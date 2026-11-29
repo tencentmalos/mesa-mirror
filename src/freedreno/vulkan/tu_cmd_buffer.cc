@@ -8,6 +8,7 @@
  */
 
 #include "tu_cmd_buffer.h"
+#include "tu_pil_scope.h"
 
 #include "util/hash_table.h"
 
@@ -2603,6 +2604,7 @@ tu_init_hw(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
    }
 
    bool track_preempt_latency = dev->autotune->emit_preempt_latency_tracking_setup(cmd, cs);
+   cmd->pil_latency_ambles = track_preempt_latency;
 
    tu_cs_emit_pkt7(cs, CP_SET_AMBLE, 3);
    tu_cs_emit_qw(cs, cmd->device->bin_preamble_entry.bo->iova +
@@ -2835,7 +2837,9 @@ tu6_emit_binning_pass(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
       trace_start_binning_ib(&cmd->trace, cs, cmd);
 
    /* emit IB to binning drawcmds: */
+   tu_pil_stage_boundary(cmd, cs, 1, false);
    tu_cs_emit_call(cs, &cmd->draw_cs);
+   tu_pil_stage_boundary(cmd, cs, 1, true);
 
    tu_clone_trace_range<CHIP>(cmd, cs, &cmd->trace, cmd->trace_renderpass_start, u_trace_end_iterator(&cmd->rp_trace));
 
@@ -3668,6 +3672,7 @@ tu6_tile_render_begin(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
    uint32_t tile_count = vsc->tile_count.width * vsc->tile_count.height;
 
    cmd->device->autotune->init_renderpass(rp_ctx, false, tile_count);
+   tu_pil_surface(cmd, cs, true, use_binning, tile_count, tiling->tile0);
 
    /* User flushes should always be executed on BR. */
    tu_emit_cache_flush_ccu<CHIP>(cmd, cs, TU_CMD_CCU_GMEM);
@@ -3856,6 +3861,9 @@ tu6_render_tile(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
 {
    uint32_t tile_idx = (tile->pos.y * vsc->tile_count.width) + tile->pos.x;
    tu6_emit_tile_select<CHIP>(cmd, &cmd->cs, tile, fdm_offsets);
+   const auto tile_size = cmd->state.tiling->tile0;
+   tu_pil_bin(cmd, cs, tile->pos.x * tile_size.width, tile->pos.y * tile_size.height,
+              tile->sysmem_extent);
    tu_lrz_before_tile<CHIP>(cmd, &cmd->cs);
 
    trace_start_draw_ib_gmem(&cmd->trace, &cmd->cs, cmd);
@@ -3868,7 +3876,9 @@ tu6_render_tile(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
    if (cmd->state.prim_generated_query_running_before_rp)
       tu_emit_event_write<CHIP>(cmd, cs, FD_STOP_PRIMITIVE_CTRS);
 
+   tu_pil_stage_boundary(cmd, cs, 3, false);
    tu_cs_emit_call(cs, &cmd->draw_cs);
+   tu_pil_stage_boundary(cmd, cs, 3, true);
 
    if (cmd->state.prim_generated_query_running_before_rp)
       tu_emit_event_write<CHIP>(cmd, cs, FD_START_PRIMITIVE_CTRS);
@@ -3895,10 +3905,16 @@ tu6_render_tile(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
       tu_cs_emit(cs, 0x0);
    }
 
+   // The store IB closes the A830 resolve group. Its existing idle wait is
+   // the first point at which a timestamp covers the completed transfer.
+   if (cmd->pil_tile_store)
+      tu_pil_stage_boundary(cmd, cs, 27, false);
    tu_cs_emit_call(cs, &cmd->tile_store_cs);
 
    tu_clone_trace_range<CHIP>(cmd, cs, &cmd->trace, cmd->trace_renderpass_start, u_trace_end_iterator(&cmd->rp_trace));
    tu_cs_emit_wfi(cs);
+   if (cmd->pil_tile_store)
+      tu_pil_stage_boundary(cmd, cs, 27, true);
 
    tu_set_render_mode<CHIP>(cs, {RM6_BIN_RENDER_END});
 
@@ -4106,6 +4122,7 @@ tu_cmd_render_tiles(struct tu_cmd_buffer *cmd,
     * state that was known only at the end of the renderpass.  They will be
     * called from tu6_render_tile().
     */
+   cmd->pil_tile_store = false;
    tu_cs_begin(&cmd->tile_store_cs);
    tu6_emit_tile_store_cs<CHIP>(cmd, &cmd->tile_store_cs);
    tu_cs_end(&cmd->tile_store_cs);
@@ -4231,7 +4248,12 @@ tu_cmd_render_sysmem(struct tu_cmd_buffer *cmd,
 
    trace_start_draw_ib_sysmem(&cmd->trace, &cmd->cs, cmd);
 
+   tu_pil_surface(cmd, &cmd->cs, false, false, 1,
+                  {cmd->state.framebuffer->width, cmd->state.framebuffer->height});
+   tu_pil_bin(cmd, &cmd->cs, 0, 0, {1, 1});
+   tu_pil_stage_boundary(cmd, &cmd->cs, 3, false);
    tu_cs_emit_call(&cmd->cs, &cmd->draw_cs);
+   tu_pil_stage_boundary(cmd, &cmd->cs, 3, true);
 
    trace_end_draw_ib_sysmem(&cmd->trace, &cmd->cs);
 
@@ -4382,6 +4404,8 @@ tu_cmd_buffer_destroy(struct vk_command_buffer *vk_cmd_buffer)
 {
    struct tu_cmd_buffer *cmd_buffer =
       container_of(vk_cmd_buffer, struct tu_cmd_buffer, vk);
+   if (cmd_buffer->device->pil_scope && !cmd_buffer->pil_queue_marker)
+      tu_pil_cancel_command(cmd_buffer);
 
    tu_cs_finish(&cmd_buffer->cs);
    tu_cs_finish(&cmd_buffer->draw_cs);
@@ -4463,6 +4487,8 @@ tu_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer,
 {
    struct tu_cmd_buffer *cmd_buffer =
       container_of(vk_cmd_buffer, struct tu_cmd_buffer, vk);
+   if (cmd_buffer->device->pil_scope && !cmd_buffer->pil_queue_marker)
+      tu_pil_cancel_command(cmd_buffer);
 
    VkResult status_check_result = VK_SUCCESS;
    if (TU_DEBUG_START(CHECK_CMD_BUFFER_STATUS))
@@ -5609,6 +5635,9 @@ tu_EndCommandBuffer(VkCommandBuffer commandBuffer)
       tu_deferred_execute(cmd_buffer, cmd_buffer);
       cmd_buffer->deferred_replaying = false;
    }
+
+   if (cmd_buffer->pil_context_active)
+      return vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_INITIALIZATION_FAILED);
 
    /* We currently flush CCU at the end of the command buffer, like
     * what the blob does. There's implicit synchronization around every
@@ -7473,12 +7502,41 @@ tu_emit_rendering_attachment_locations(struct tu_cmd_buffer *cmd)
    }
 }
 
+// Dynamic rendering has no VkFramebuffer. Identify its ordered attachment views
+// on this replay device, including resolve views and empty slots. The Turnip PIL
+// producer and the RenderDoc attachment lookup use the same 64-bit key.
+template <typename ViewHandle>
+static uint64_t DynamicSurfaceKey(uint32_t count, const VkRenderingAttachmentInfo *colors,
+                                  const VkRenderingAttachmentInfo *depth,
+                                  const VkRenderingAttachmentInfo *stencil, ViewHandle handle)
+{
+  uint64_t key = UINT64_C(14695981039346656037);
+  auto mix = [&](uint64_t word) { key = (key ^ word) * UINT64_C(1099511628211); };
+  auto attachment = [&](const VkRenderingAttachmentInfo *a) {
+    mix(a && a->imageView != VK_NULL_HANDLE ? handle(a->imageView) : 0);
+    mix(a && a->imageView != VK_NULL_HANDLE && a->resolveMode != VK_RESOLVE_MODE_NONE && a->resolveImageView != VK_NULL_HANDLE
+            ? handle(a->resolveImageView) : 0);
+  };
+  mix(count);
+  for(uint32_t i = 0; i < count; ++i)
+    attachment(colors + i);
+  attachment(depth);
+  attachment(stencil);
+  return key ? key : 1;
+}
+
 template <chip CHIP>
 VKAPI_ATTR void VKAPI_CALL
 tu_CmdBeginRendering(VkCommandBuffer commandBuffer,
                      const VkRenderingInfo *pRenderingInfo)
 {
    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+
+   if (cmd->pil_context_active && cmd->pil_stages) {
+      cmd->pil_dynamic_surface = DynamicSurfaceKey(pRenderingInfo->colorAttachmentCount,
+         pRenderingInfo->pColorAttachments, pRenderingInfo->pDepthAttachment,
+         pRenderingInfo->pStencilAttachment, [](VkImageView view) { return (uint64_t)view; });
+   }
 
    tu_setup_dynamic_render_pass(cmd, pRenderingInfo);
    tu_setup_dynamic_framebuffer(cmd, pRenderingInfo);
@@ -9107,6 +9165,8 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
       tu6_draw_common_state<CHIP>(cmd, cs, indexed, draw_count);
    if (unlikely(cmd->dde_touch.pending_count))
       tu_dde_touch_flush(cmd, cs);
+   if (unlikely(cmd->pil_draw_slots || cmd->pil_context_active))
+      tu_pil_draw_boundary(cmd, false);
    return result;
 }
 
@@ -9317,6 +9377,14 @@ tu6_emit_empty_vs_params(struct tu_cmd_buffer *cmd)
    cmd->state.last_vs_params.empty = true;
 }
 
+static inline void
+tu_draw_end(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
+{
+   if (unlikely(cmd->pil_draw_slots || cmd->pil_context_active))
+      tu_pil_draw_boundary(cmd, true);
+   trace_end_draw(&cmd->rp_trace, cs);
+}
+
 template <chip CHIP>
 VKAPI_ATTR void VKAPI_CALL
 tu_CmdDraw(VkCommandBuffer commandBuffer,
@@ -9337,7 +9405,7 @@ tu_CmdDraw(VkCommandBuffer commandBuffer,
    tu_cs_emit(cs, instanceCount);
    tu_cs_emit(cs, vertexCount);
 
-   trace_end_draw(&cmd->rp_trace, cs);
+   tu_draw_end(cmd, cs);
 }
 TU_GENX(tu_CmdDraw);
 
@@ -9386,7 +9454,7 @@ tu_CmdDrawMultiEXT(VkCommandBuffer commandBuffer,
    }
 
    if (i != 0)
-      trace_end_draw(&cmd->rp_trace, cs);
+      tu_draw_end(cmd, cs);
 }
 TU_GENX(tu_CmdDrawMultiEXT);
 
@@ -9414,7 +9482,7 @@ tu_CmdDrawIndexed(VkCommandBuffer commandBuffer,
    tu_cs_emit_qw(cs, cmd->state.index_va);
    tu_cs_emit(cs, cmd->state.max_index_count);
 
-   trace_end_draw(&cmd->rp_trace, cs);
+   tu_draw_end(cmd, cs);
 }
 TU_GENX(tu_CmdDrawIndexed);
 
@@ -9468,7 +9536,7 @@ tu_CmdDrawMultiIndexedEXT(VkCommandBuffer commandBuffer,
    }
 
    if (i != 0)
-      trace_end_draw(&cmd->rp_trace, cs);
+      tu_draw_end(cmd, cs);
 }
 TU_GENX(tu_CmdDrawMultiIndexedEXT);
 
@@ -9513,7 +9581,7 @@ tu_CmdDrawIndirect(VkCommandBuffer commandBuffer,
    tu_cs_emit_qw(cs, vk_buffer_address(&buf->vk, offset));
    tu_cs_emit(cs, stride);
 
-   trace_end_draw(&cmd->rp_trace, cs);
+   tu_draw_end(cmd, cs);
 }
 TU_GENX(tu_CmdDrawIndirect);
 
@@ -9546,7 +9614,7 @@ tu_CmdDrawIndexedIndirect(VkCommandBuffer commandBuffer,
    tu_cs_emit_qw(cs, vk_buffer_address(&buf->vk, offset));
    tu_cs_emit(cs, stride);
 
-   trace_end_draw(&cmd->rp_trace, cs);
+   tu_draw_end(cmd, cs);
 }
 TU_GENX(tu_CmdDrawIndexedIndirect);
 
@@ -9585,7 +9653,7 @@ tu_CmdDrawIndirectCount(VkCommandBuffer commandBuffer,
    tu_cs_emit_qw(cs, vk_buffer_address(&count_buf->vk, countBufferOffset));
    tu_cs_emit(cs, stride);
 
-   trace_end_draw(&cmd->rp_trace, cs);
+   tu_draw_end(cmd, cs);
 }
 TU_GENX(tu_CmdDrawIndirectCount);
 
@@ -9621,7 +9689,7 @@ tu_CmdDrawIndexedIndirectCount(VkCommandBuffer commandBuffer,
    tu_cs_emit_qw(cs, vk_buffer_address(&count_buf->vk, countBufferOffset));
    tu_cs_emit(cs, stride);
 
-   trace_end_draw(&cmd->rp_trace, cs);
+   tu_draw_end(cmd, cs);
 }
 TU_GENX(tu_CmdDrawIndexedIndirectCount);
 
@@ -9671,7 +9739,7 @@ tu_CmdDrawIndirectByteCountEXT(VkCommandBuffer commandBuffer,
    tu_cs_emit(cs, counterOffset);
    tu_cs_emit(cs, vertexStride);
 
-   trace_end_draw(&cmd->rp_trace, cs);
+   tu_draw_end(cmd, cs);
 }
 TU_GENX(tu_CmdDrawIndirectByteCountEXT);
 
@@ -10242,6 +10310,7 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
       tu_set_render_mode<CHIP>(cs, { .shader_uses_rt = true });
    }
 
+   tu_pil_stage_boundary(cmd, cs, TU_PIL_STAGE_DISPATCH, false);
    if (info->indirect) {
       trace_start_compute_indirect(&cmd->trace, cs, cmd, info->unaligned,
                                    (char *)shader->variant->blake3_str);
@@ -10290,6 +10359,7 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
 
       trace_end_compute(&cmd->trace, cs);
    }
+   tu_pil_stage_boundary(cmd, cs, TU_PIL_STAGE_DISPATCH, true);
 
    /* For the workaround above, because it's using the "wrong" context for
     * SP_PS_INSTR_SIZE we should emit another dummy event write to avoid a
@@ -10324,6 +10394,7 @@ tu_CmdDispatchBase(VkCommandBuffer commandBuffer,
    info.offsets[0] = base_x;
    info.offsets[1] = base_y;
    info.offsets[2] = base_z;
+   cmd_buffer->pil_count_non_draw();
    tu_dispatch<CHIP>(cmd_buffer, &info);
 }
 TU_GENX(tu_CmdDispatchBase);
@@ -10340,6 +10411,7 @@ tu_CmdDispatchIndirect(VkCommandBuffer commandBuffer,
 
    info.indirect = vk_buffer_address(&buffer->vk, offset);
 
+   cmd_buffer->pil_count_non_draw();
    tu_dispatch<CHIP>(cmd_buffer, &info);
 }
 TU_GENX(tu_CmdDispatchIndirect);

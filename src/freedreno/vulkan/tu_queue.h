@@ -27,6 +27,9 @@ struct tu_queue
    enum tu_queue_type type;
    uint32_t msm_queue_id;
    uint32_t priority;
+   bool pil_power_vote;
+   /* Borrowed only while holding device->submit_mutex for this submission. */
+   struct tu_bo *pil_clock_bo;
 
    uint32_t sparse_queue_id;
 

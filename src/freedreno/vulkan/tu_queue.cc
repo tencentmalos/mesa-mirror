@@ -20,6 +20,7 @@
 #include "tu_dynamic_rendering.h"
 #include "tu_image.h"
 #include "tu_knl.h"
+#include "tu_pil_scope.h"
 
 static int
 tu_get_submitqueue_priority(const struct tu_physical_device *pdevice,
@@ -422,6 +423,7 @@ queue_submit(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
    bool u_trace_enabled = u_trace_should_process(&queue->device->trace_context);
    struct util_dynarray dump_cmds;
    struct tu_cs *autotune_cs = NULL;
+   tu_pil_execution *pil_executions = nullptr;
 
    if (vk_submit->buffer_bind_count ||
        vk_submit->image_bind_count ||
@@ -444,8 +446,10 @@ queue_submit(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
 
    VkResult result =
       tu_insert_dynamic_cmdbufs(device, &cmd_buffers, &cmdbuf_count);
-   if (result != VK_SUCCESS)
+   if (result != VK_SUCCESS) {
+      pthread_mutex_unlock(&device->submit_mutex);
       return result;
+   }
 
    bool has_trace_points = false;
    static_assert(offsetof(struct tu_cmd_buffer, vk) == 0,
@@ -458,8 +462,10 @@ queue_submit(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
    struct tu_u_trace_submission_data *u_trace_submission_data = NULL;
 
    void *submit = tu_submit_create(device);
-   if (!submit)
+   if (!submit) {
+      result = VK_ERROR_OUT_OF_HOST_MEMORY;
       goto fail_create_submit;
+   }
 
    result = resolve_vis_stream_patchpoints(queue, submit, &dump_cmds,
                                            cmd_buffers, cmdbuf_count);
@@ -490,6 +496,19 @@ queue_submit(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
 
       submit_add_entries(device, submit, &dump_cmds, cs->entries,
                          cs->entry_count);
+
+      if (unlikely(TU_DEBUG(PIL_READBACK)) && device->pil_scope) {
+         if (cmd_buffer->pil_queue_clock) {
+            queue->pil_clock_bo = cmd_buffer->pil_queue_clock;
+            *cmd_buffer->pil_queue_submit_id = device->submit_count;
+         }
+         tu_cs *postamble = nullptr;
+         result = tu_pil_prepare_execution(queue, cmd_buffer, &pil_executions, &postamble);
+         if (result != VK_SUCCESS)
+            goto out;
+         if (postamble)
+            submit_add_entries(device, submit, &dump_cmds, postamble->entries, postamble->entry_count);
+      }
 
       if (u_trace_submission_data &&
           u_trace_submission_data->timestamp_copy_data) {
@@ -551,8 +570,6 @@ queue_submit(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
       fd_rd_output_end(rd_output);
    }
 
-   util_dynarray_fini(&dump_cmds);
-
 #ifdef HAVE_PERFETTO
    if (u_trace_should_process(&device->trace_context)) {
       for (int i = 0; i < vk_submit->command_buffer_count; i++)
@@ -566,9 +583,11 @@ queue_submit(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
                       vk_submit->signals, vk_submit->signal_count,
                       u_trace_submission_data);
 
-   if (result != VK_SUCCESS) {
-      pthread_mutex_unlock(&device->submit_mutex);
+   if (result != VK_SUCCESS)
       goto out;
+   if (pil_executions) {
+      tu_pil_finish_executions(pil_executions, true);
+      pil_executions = nullptr;
    }
 
    if (TU_DEBUG(CMD_AUDIT))
@@ -599,15 +618,21 @@ queue_submit(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
 
    device->submit_count++;
 
-   pthread_mutex_unlock(&device->submit_mutex);
-   pthread_cond_broadcast(&queue->device->timeline_cond);
-
-   u_trace_context_process(&device->trace_context, false);
-
 out:
+   queue->pil_clock_bo = nullptr;
+   if (pil_executions)
+      tu_pil_finish_executions(pil_executions, false);
+   if (result != VK_SUCCESS && u_trace_submission_data)
+      tu_u_trace_submission_data_finish(device, u_trace_submission_data);
    tu_submit_finish(device, submit);
 
 fail_create_submit:
+   util_dynarray_fini(&dump_cmds);
+   pthread_mutex_unlock(&device->submit_mutex);
+   if (result == VK_SUCCESS) {
+      pthread_cond_broadcast(&device->timeline_cond);
+      u_trace_context_process(&device->trace_context, false);
+   }
    if (cmd_buffers != (struct tu_cmd_buffer **) vk_submit->command_buffers)
       vk_free(&queue->device->vk.alloc, cmd_buffers);
 
@@ -636,6 +661,8 @@ tu_queue_init(struct tu_device *device,
       return result;
 
    queue->device = device;
+   queue->pil_power_vote = false;
+   queue->pil_clock_bo = nullptr;
    queue->type = type;
    queue->fence = -1;
    queue->priority = -1;

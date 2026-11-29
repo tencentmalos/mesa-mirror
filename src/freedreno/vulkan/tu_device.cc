@@ -7,6 +7,8 @@
  * Copyright © 2015 Intel Corporation
  */
 
+#include "turnip_pil_resolver.h"
+#include "tu_pil_scope.h"
 #include "tu_device.h"
 
 #include "drm-uapi/drm_fourcc.h"
@@ -3316,6 +3318,9 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
    device->vk.flush_buffer_write_cp = tu_flush_buffer_write_cp;
    device->vk.cmd_fill_buffer_addr = tu_cmd_fill_buffer_addr;
 
+   if (TU_DEBUG_START(PIL_READBACK) && physical_device->info->chip == A8XX &&
+       device->instance->knl->pil_counter_lease)
+      tu_pil_init(device);
    device->vis_stream_count = 0;
 
    *pDevice = tu_device_to_handle(device);
@@ -3381,6 +3386,7 @@ tu_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    if (!device)
       return;
 
+   tu_pil_finish(device);
    tu_memory_trace_finish(device);
 
    if (FD_RD_DUMP(ENABLE))
@@ -3559,10 +3565,127 @@ tu_EnumerateInstanceExtensionProperties(const char *pLayerName,
       &tu_instance_extensions_supported, pPropertyCount, pProperties);
 }
 
+/* RenderDoc on Odin3 KGSL: use this device's dispatch table for all monitor
+ * operations. Expose the private test interface only when pil_readback is set.
+ * The production QCOM scope also requires a per-draw counter source. */
+static tu_scope_monitor *
+tu_pil_create_monitor(VkDevice handle)
+{
+   VK_FROM_HANDLE(tu_device, dev, handle);
+   if (!dev || dev->physical_device->info->chip != A8XX)
+      return NULL;
+   const auto &vk = dev->vk.dispatch_table;
+   const tu_scope_dispatch dispatch = {
+      handle, vk.CmdCopyBuffer, vk.CmdPipelineBarrier, vk.GetFenceStatus,
+      vk.WaitForFences, vk.InvalidateMappedMemoryRanges, vk.UnmapMemory,
+      vk.DestroyBuffer, vk.FreeMemory, vk.DestroyFence
+   };
+   return tu_scope_monitor_create(&dispatch);
+}
+
+/* The qprofiler 2026.8 scope ABI takes a device, a count and a writable
+ * array for both creation and deletion. Each live handle owns one monitor. */
+static uint32_t VKAPI_CALL
+tu_pil_create_monitors(VkDevice device, uint32_t count, tu_scope_monitor **out)
+{
+   if (!device || !count || !out)
+      return 5;
+   memset(out, 0, sizeof(*out) * count);
+   for (uint32_t i = 0; i < count; i++) {
+      out[i] = tu_pil_create_monitor(device);
+      if (!out[i]) {
+         for (uint32_t j = 0; j < i; j++) {
+            tu_scope_monitor_destroy(out[j]);
+            out[j] = NULL;
+         }
+         return 4;
+      }
+   }
+   return 0;
+}
+
+static uint32_t VKAPI_CALL
+tu_pil_delete_monitors(VkDevice device, uint32_t count, tu_scope_monitor **handles)
+{
+   if (!device || !count || !handles)
+      return 5;
+   for (uint32_t i = 0; i < count; i++) {
+      if (!handles[i])
+         continue;
+      if (!tu_scope_monitor_uses_device(handles[i], device))
+         return 5;
+      for (uint32_t j = 0; j < i; j++) {
+         if (handles[j] == handles[i])
+            return 5;
+      }
+   }
+   if (!tu_pil_detach_monitors(tu_device_from_handle(device), count, handles))
+      return 4;
+   for (uint32_t i = 0; i < count; i++) {
+      if (!handles[i])
+         continue;
+      VkResult status = tu_scope_monitor_destroy(handles[i]);
+      if (status == VK_SUCCESS || status == VK_ERROR_DEVICE_LOST)
+         handles[i] = NULL;
+      if (status != VK_SUCCESS)
+         return 4;
+   }
+   return 0;
+}
+
+static PFN_vkVoidFunction VKAPI_CALL
+tu_pil_resolve_scope(uint32_t id)
+{
+   switch (id) {
+   case 82: return (PFN_vkVoidFunction)tu_pil_create_monitors;
+   case 83: return (PFN_vkVoidFunction)tu_pil_delete_monitors;
+   default: return tu_pil_scope_function(id, false);
+   }
+}
+
+static bool
+tu_pil_resolver_name(const char *name)
+{
+   return !strcmp(name, "vkGetProfilingProcAddressQCOM") || !strcmp(name, "sdpGetProcAddressQCOM");
+}
+
+static const tu_pil_readback_api *VKAPI_CALL
+tu_get_pil_scope_readback(VkDevice handle, uint32_t version)
+{
+   VK_FROM_HANDLE(tu_device, dev, handle);
+   if (!dev || dev->physical_device->info->chip != A8XX ||
+       (version != 2 && version != TU_PIL_READBACK_API_VERSION))
+      return NULL;
+   static const tu_pil_readback_api api = {
+      tu_scope_prepare, tu_scope_record_copy, tu_scope_commit, tu_scope_cancel,
+      tu_pil_prepare_lopc, tu_scope_read_v33,
+   };
+   return &api;
+}
+
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
+tu_GetDeviceProcAddr(VkDevice handle, const char *pName)
+{
+   VK_FROM_HANDLE(tu_device, dev, handle);
+   if (dev && TU_DEBUG(PIL_READBACK) && dev->physical_device->info->chip == A8XX) {
+      if (dev->pil_scope && !strcmp(pName, "vkGetPilScopeDiagnosticMESA"))
+         return (PFN_vkVoidFunction)tu_pil_get_diagnostic;
+      if (tu_pil_resolver_name(pName))
+         return (PFN_vkVoidFunction)tu_pil_resolve_scope;
+      if (!strcmp(pName, "vkGetPilScopeReadbackMESA")) {
+         mesa_logi_once("Turnip PIL: using the diagnostic scope readback interface");
+         return (PFN_vkVoidFunction)tu_get_pil_scope_readback;
+      }
+   }
+   return dev ? vk_device_get_proc_addr(&dev->vk, pName) : NULL;
+}
+
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
 tu_GetInstanceProcAddr(VkInstance _instance, const char *pName)
 {
    VK_FROM_HANDLE(tu_instance, instance, _instance);
+   if (instance && TU_DEBUG(PIL_READBACK) && tu_pil_resolver_name(pName))
+      return (PFN_vkVoidFunction)tu_pil_resolve_scope;
    return vk_instance_get_proc_addr(instance != NULL ? &instance->vk : NULL,
                                     &tu_instance_entrypoints,
                                     pName);
@@ -4777,6 +4900,29 @@ tu_dump_bo_del(struct tu_device *dev, struct tu_bo *bo)
       exchanging_bo->dump_bo_list_idx = bo->dump_bo_list_idx;
       mtx_unlock(&dev->bo_mutex);
    }
+}
+
+static void
+pil_frame_delimiter(VkCommandBuffer handle, const char *name)
+{
+   auto *cmd = tu_cmd_buffer_from_handle(handle);
+   if (cmd->pil_context_active && cmd->pil_sdk_draws && name &&
+       !strcmp(name, "vr-marker,frame_end,type,application"))
+      cmd->pil_frame_delimiter = true;
+}
+
+void
+tu_CmdInsertDebugUtilsLabelEXT(VkCommandBuffer handle, const VkDebugUtilsLabelEXT *label)
+{
+   pil_frame_delimiter(handle, label->pLabelName);
+   vk_common_CmdInsertDebugUtilsLabelEXT(handle, label);
+}
+
+void
+tu_CmdDebugMarkerInsertEXT(VkCommandBuffer handle, const VkDebugMarkerMarkerInfoEXT *marker)
+{
+   pil_frame_delimiter(handle, marker->pMarkerName);
+   vk_common_CmdDebugMarkerInsertEXT(handle, marker);
 }
 
 void

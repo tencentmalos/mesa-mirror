@@ -1,0 +1,1963 @@
+/* SPDX-License-Identifier: MIT
+ * RenderDoc PIL diagnostics on Odin3. Keep KGSL leases, command recordings
+ * and queue executions device-local. Calibration markers carry no metric data.
+ */
+#include "tu_pil_scope.h"
+#include "tu_buffer.h"
+#include "tu_cmd_buffer.h"
+#include "tu_cs.h"
+#include "tu_device.h"
+#include "tu_image.h"
+#include "tu_queue.h"
+#include "vk_format.h"
+#include "vk_command_pool.h"
+#include "vk_fence.h"
+#include <atomic>
+#include <mutex>
+#include <new>
+
+enum : uint32_t { success = 0, unavailable = 4, invalid = 5 };
+enum class scope_kind { command, queue };
+enum : uint32_t {
+   a830_sample = 1u << 28, a830_marker = 3u << 28,
+   a830_drain = 6u << 28, a830_save_cursor = 8u << 28,
+};
+static constexpr uint32_t context_capacity = 16384;
+static constexpr uint32_t context_header = 256;
+static constexpr uint32_t context_size = context_header + 2 * context_capacity * 16;
+static constexpr uint32_t saved_offset = context_size;
+struct tu_pil_draw_slots {
+   VkBuffer buffer;
+   VkDeviceSize offset;
+   uint32_t count;
+   uint32_t ordinal;
+   bool failed;
+   uint64_t cursor_iova;
+};
+struct queue_capture;
+struct scope_binding {
+   queue_capture *queue_capture_state;
+   scope_kind kind;
+   const void *target;
+   tu_scope_monitor *monitor;
+   VkFence completion;
+   scope_binding *next;
+   tu_pil_draw_slots draws;
+   tu_bo *source;
+   uint64_t source_iova;
+   size_t size;
+   tu_pil_lane_descriptor lanes[6];
+   tu_lopc_layout layout;
+   bool recorded, ending, writable, writer_armed;
+   unsigned preparing;
+   uint32_t sp_mask, bv_mask, cp_mask;
+   tu_queue *last_queue;
+   uint32_t last_timestamp;
+};
+/* A830 vertex lanes and the two clock lanes shared by both public trace modes. */
+static const struct { uint32_t group, selector; } vertex_lanes[] = {
+   {10, 34}, {10, 35}, {49, 34}, {49, 35}, {0, 1}, {27, 0},
+};
+struct tu_pil_state {
+   std::mutex lock;
+   bool enabled = false;
+   bool sdk = false;
+   unsigned leases = 0;
+   unsigned count = 0;
+   unsigned recordings = 0;
+   uint32_t request_order[ARRAY_SIZE(vertex_lanes)];
+   uint32_t stream_ids[ARRAY_SIZE(vertex_lanes)];
+   scope_binding *bindings = nullptr;
+};
+
+void
+tu_pil_init(tu_device *dev)
+{
+   dev->pil_scope = new (std::nothrow) tu_pil_state();
+}
+
+/* Keep outstanding references on a failed PUT, so that disable can retry. */
+static bool
+release_leases(tu_device *dev)
+{
+   auto *state = dev->pil_scope;
+   for (int i = ARRAY_SIZE(vertex_lanes) - 1; i >= 0; i--) {
+      if (!(state->leases & (1u << i)))
+         continue;
+      const auto &lane = vertex_lanes[i];
+      if (!dev->instance->knl->pil_counter_lease(dev, lane.group, lane.selector, nullptr))
+         state->leases &= ~(1u << i);
+   }
+   return !state->leases;
+}
+
+static uint32_t VKAPI_CALL
+enable_lanes(VkDevice device, uint32_t mode, uint32_t count, const uint32_t *groups,
+             const uint32_t *ids, bool sdk)
+{
+   VK_FROM_HANDLE(tu_device, dev, device);
+   if (!dev || !groups || !ids || !count)
+      return invalid;
+   if (sdk && (dev->physical_device->dev_id.chip_id != 0x44050000 ||
+               !dev->physical_device->has_preemption))
+      return unavailable;
+   const bool stages = sdk && mode == 1 && count == 2;
+   const bool draws = mode == 5 && (count == 4 || (sdk && count == ARRAY_SIZE(vertex_lanes)));
+   if (!dev->pil_scope || (!stages && !draws))
+      return unavailable;
+   unsigned mask = 0;
+   uint32_t order[ARRAY_SIZE(vertex_lanes)] = {};
+   for (uint32_t i = 0; i < count; i++) {
+      for (unsigned j = 0; j < ARRAY_SIZE(vertex_lanes); j++) {
+         if (groups[i] == vertex_lanes[j].group && ids[i] == vertex_lanes[j].selector) {
+            mask |= 1u << j;
+            order[i] = j;
+         }
+      }
+   }
+   if (mask != (stages ? 0x30u : (1u << count) - 1))
+      return unavailable;
+
+   auto *state = dev->pil_scope;
+   std::lock_guard<std::mutex> guard(state->lock);
+   if (state->enabled || state->recordings) {
+      if (state->sdk != sdk || state->count != count ||
+          (sdk && memcmp(state->request_order, order, count * sizeof(order[0]))))
+         return unavailable;
+      state->enabled = true;
+      return success;
+   }
+   if (state->leases && !release_leases(dev))
+      return unavailable;
+   for (unsigned i = 0; i < ARRAY_SIZE(vertex_lanes); i++) {
+      if (!(mask & (1u << i)))
+         continue;
+      const auto &lane = vertex_lanes[i];
+      if (dev->instance->knl->pil_counter_lease(dev, lane.group, lane.selector,
+                                               &state->stream_ids[i])) {
+         mesa_logw("PIL could not reserve group %u selector %u", lane.group, lane.selector);
+         release_leases(dev);
+         return unavailable;
+      }
+      state->leases |= 1u << i;
+      if (sdk && state->stream_ids[i] == UINT32_MAX) {
+         release_leases(dev);
+         return unavailable;
+      }
+   }
+   state->enabled = true;
+   state->sdk = sdk;
+   state->count = count;
+   memcpy(state->request_order, order, count * sizeof(order[0]));
+   mesa_logi("Turnip PIL enabled mode %u with %u counter leases", mode, count);
+   return success;
+}
+
+template <bool sdk>
+static uint32_t VKAPI_CALL
+enable(VkDevice device, uint32_t mode, uint32_t count, const uint32_t *groups, const uint32_t *ids)
+{
+   return enable_lanes(device, mode, count, groups, ids, sdk);
+}
+
+/* PI 92 supplies the options separately. A830 emits v33 records for the
+ * public stage trace and low-overhead draw trace. */
+template <bool sdk>
+static uint32_t VKAPI_CALL
+reserve_lopc_lanes(VkDevice device, uint32_t mode, uint32_t count, const uint32_t *groups,
+                   const uint32_t *ids, uint32_t flags)
+{
+   if (sdk) {
+      mesa_logi("PIL SDK enable mode=%u count=%u options=%#x", mode, count, flags);
+      if (groups && ids)
+         for (unsigned i = 0; i < MIN2(count, 16u); ++i)
+            mesa_logi("PIL SDK lane %u:%u", groups[i], ids[i]);
+   }
+   if (!(sdk && mode == 1 && flags == 0x3) && (mode != 5 || (flags & ~0x2u) != 0xd5u))
+      return unavailable;
+   return enable<sdk>(device, mode, count, groups, ids);
+}
+
+static void discard_queue_capture(scope_binding *item);
+
+static void
+erase(tu_device *dev, scope_binding **link)
+{
+   auto *item = *link;
+   *link = item->next;
+   if (item->queue_capture_state)
+      discard_queue_capture(item);
+   if (item->kind == scope_kind::command && item->draws.buffer) {
+      auto *cmd = (tu_cmd_buffer *)item->target;
+      cmd->pil_draw_slots = nullptr;
+   }
+   if (item->completion)
+      dev->vk.dispatch_table.DestroyFence(tu_device_to_handle(dev), item->completion, nullptr);
+   if (item->source)
+      tu_bo_finish(dev, item->source);
+   delete item;
+}
+
+/* A deferred fence belongs solely to this scope. It never borrows an
+ * application's fence past the end-queue call. */
+static VkResult
+completed(tu_device *dev, scope_binding *item)
+{
+   if (item->last_queue)
+      return tu_queue_wait_fence(item->last_queue, item->last_timestamp, 0);
+   if (!item->completion)
+      return VK_NOT_READY;
+   return dev->vk.dispatch_table.GetFenceStatus(tu_device_to_handle(dev), item->completion);
+}
+
+static VkResult
+counter_layout(VkDevice handle, uint32_t *count, tu_pil_lane_descriptor *lanes)
+{
+   VK_FROM_HANDLE(tu_device, dev, handle);
+   if (!dev || !dev->pil_scope || !count)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   auto *state = dev->pil_scope;
+   std::lock_guard<std::mutex> guard(state->lock);
+   const uint32_t capacity = lanes ? *count : 0;
+   *count = 0;
+   if (!state->enabled)
+      return VK_NOT_READY;
+   for (unsigned i = 0; i < state->count; ++i)
+      if (state->stream_ids[state->sdk ? state->request_order[i] : i] == UINT32_MAX)
+         return VK_ERROR_FEATURE_NOT_PRESENT;
+
+   const uint32_t total = state->count;
+   *count = lanes ? MIN2(capacity, total) : total;
+   if (lanes) {
+      for (uint32_t i = 0; i < *count; i++) {
+         const auto j = state->sdk ? state->request_order[i] : i;
+         lanes[i] = {vertex_lanes[j].group, vertex_lanes[j].selector, state->stream_ids[j]};
+      }
+      if (*count < total)
+         return VK_INCOMPLETE;
+   }
+   return VK_SUCCESS;
+}
+
+static uint32_t VKAPI_CALL
+disable(VkDevice device)
+{
+   VK_FROM_HANDLE(tu_device, dev, device);
+   if (!dev || !dev->pil_scope)
+      return invalid;
+   auto *state = dev->pil_scope;
+   std::lock_guard<std::mutex> guard(state->lock);
+   for (auto *item = state->bindings; item; item = item->next) {
+      if (item->preparing)
+         return unavailable;
+      if (item->recorded && !item->last_queue)
+         continue;
+      VkResult rc = completed(dev, item);
+      if (rc != VK_SUCCESS && rc != VK_ERROR_DEVICE_LOST)
+         return unavailable;
+   }
+   while (state->bindings)
+      erase(dev, &state->bindings);
+   state->enabled = false;
+   // Recorded command buffers own their scratch BO and reference the actual
+   // KGSL slots. They can be submitted again after PIL stops. Keep the same
+   // leases until reset so the recorded commands cannot select recycled slots.
+   if (state->recordings)
+      return success;
+   return release_leases(dev) ? success : unavailable;
+}
+
+tu_scope_submission *
+tu_pil_prepare_lopc(VkDevice device, tu_scope_monitor *monitor, const tu_scope_storage *storage,
+                    const tu_lopc_layout *streams)
+{
+   if (!streams || streams->lanes || streams->lane_count || !tu_scope_monitor_uses_device(monitor, device))
+      return nullptr;
+   tu_pil_lane_descriptor lanes[ARRAY_SIZE(vertex_lanes)];
+   uint32_t count = ARRAY_SIZE(lanes);
+   if (counter_layout(device, &count, lanes) != VK_SUCCESS)
+      return nullptr;
+   tu_lopc_layout layout = *streams;
+   layout.lanes = lanes;
+   layout.lane_count = count;
+   return tu_scope_prepare_lopc(monitor, storage, &layout);
+}
+
+void
+tu_pil_finish(tu_device *dev)
+{
+   auto *state = dev->pil_scope;
+   if (!state)
+      return;
+   while (state->bindings) {
+      auto *item = state->bindings;
+      if (item->completion)
+         dev->vk.dispatch_table.WaitForFences(tu_device_to_handle(dev), 1, &item->completion,
+                                             VK_TRUE, UINT64_MAX);
+      erase(dev, &state->bindings);
+   }
+   if (!release_leases(dev))
+      mesa_logw("Turnip PIL: KGSL counter release failed during device teardown");
+   delete state;
+   dev->pil_scope = nullptr;
+}
+
+static scope_binding **
+find(tu_pil_state *state, tu_scope_monitor *monitor)
+{
+   auto **link = &state->bindings;
+   while (*link && (*link)->monitor != monitor)
+      link = &(*link)->next;
+   return link;
+}
+
+bool
+tu_pil_detach_monitors(tu_device *dev, uint32_t count, tu_scope_monitor **monitors)
+{
+   auto *state = dev->pil_scope;
+   if (!state)
+      return true;
+   std::lock_guard<std::mutex> guard(state->lock);
+   /* Validate the whole batch before detaching any recorded primary. */
+   for (uint32_t i = 0; i < count; i++) {
+      auto *item = *find(state, monitors[i]);
+      if (item && item->preparing)
+         return false;
+      if (!item || (item->recorded && !item->last_queue))
+         continue;
+      VkResult rc = completed(dev, item);
+      if (rc != VK_SUCCESS && rc != VK_ERROR_DEVICE_LOST)
+         return false;
+   }
+   for (uint32_t i = 0; i < count; i++) {
+      auto **link = find(state, monitors[i]);
+      if (*link)
+         erase(dev, link);
+   }
+   return true;
+}
+
+static uint32_t
+begin(tu_device *dev, scope_kind kind, const void *target, tu_scope_monitor *monitor)
+{
+   auto *state = dev->pil_scope;
+   if (!state || !tu_scope_monitor_uses_device(monitor, tu_device_to_handle(dev)))
+      return invalid;
+   std::lock_guard<std::mutex> guard(state->lock);
+   if (!state->enabled)
+      return unavailable;
+   for (auto **link = &state->bindings; *link;) {
+      auto *it = *link;
+      if (it->monitor == monitor) {
+         if (!it->completion)
+            return invalid;
+         if (completed(dev, it) != VK_SUCCESS)
+            return unavailable;
+         erase(dev, link);
+         continue;
+      }
+      if (it->target == target && !it->completion)
+         return invalid;
+      link = &it->next;
+   }
+   auto *item = new (std::nothrow) scope_binding{};
+   if (!item)
+      return unavailable;
+   item->kind = kind;
+   item->target = target;
+   item->monitor = monitor;
+   item->next = state->bindings;
+   state->bindings = item;
+   return success;
+}
+
+static bool
+recording(tu_cmd_buffer *cmd)
+{
+   return cmd && cmd->vk.state == MESA_VK_COMMAND_BUFFER_STATE_RECORDING &&
+          !(cmd->vk.pool->flags & VK_COMMAND_POOL_CREATE_PROTECTED_BIT) &&
+          cmd->queue_family_index == TU_QUEUE_GENERAL;
+}
+
+static VkResult arm_context(VkCommandBuffer command, tu_scope_monitor *monitor);
+
+static uint32_t VKAPI_CALL
+command_begin(VkCommandBuffer command, tu_scope_monitor *monitor)
+{
+   VK_FROM_HANDLE(tu_cmd_buffer, cmd, command);
+   if (!recording(cmd))
+      return invalid;
+   uint32_t result = begin(cmd->device, scope_kind::command, cmd, monitor);
+   if (result != success || !cmd->device->pil_scope->sdk)
+      return result;
+   VkResult rc = arm_context(command, monitor);
+   if (rc != VK_SUCCESS) {
+      mesa_logw_once("PIL command monitor could not arm recording: %d usage=%#x deferred=%d", rc, cmd->usage_flags, cmd->deferred_recording);
+      tu_pil_cancel_command(cmd);
+      return unavailable;
+   }
+   cmd->pil_sdk_draws = true;
+   cmd->pil_stages = cmd->device->pil_scope->count == 2;
+   return success;
+}
+
+/* Command-local working storage. A primary that requests this monitor is not
+ * simultaneously executable. Its completed v33 copy is owned by the submission.
+ * Keep the switch cursors outside the region that the v33 packer consumes. */
+
+
+static void
+set_user_amble(tu_cs *cs, const tu_cs_entry &entry, bool away)
+{
+   tu_cs_emit_pkt7(cs, CP_SET_AMBLE, 3);
+   tu_cs_emit_qw(cs, entry.size ? entry.bo->iova + entry.offset : 0);
+   tu_cs_emit(cs, CP_SET_AMBLE_2_DWORDS(entry.size / 4) |
+                  CP_SET_AMBLE_2_TYPE(away ? POSTAMBLE_AMBLE_TYPE : PREAMBLE_AMBLE_TYPE));
+}
+
+static void
+store_word(tu_cs *cs, uint64_t address, uint32_t value)
+{
+   tu_cs_emit_pkt7(cs, CP_MEM_WRITE, 3);
+   tu_cs_emit_qw(cs, address);
+   tu_cs_emit(cs, value);
+}
+
+static void
+scope_cursor(tu_cs *cs, bool reload, uint64_t address)
+{
+   tu_cs_emit_pkt7(cs, CP_SCOPE_CNTL, 3);
+   tu_cs_emit(cs, reload ? 9u << 28 : a830_save_cursor);
+   tu_cs_emit_qw(cs, address);
+}
+
+/* Program the A830 low-overhead vertex route for the four leases in this
+ * recording. All destinations are in the primary's bounded, private atlas. */
+static void
+scope_reg(tu_cs *cs, unsigned reg, uint32_t value)
+{
+   tu_cs_emit_pkt4(cs, reg, 1);
+   tu_cs_emit(cs, value);
+}
+
+static void
+match_config(tu_cs *cs, uint32_t reg, uint32_t expected, uint64_t dst)
+{
+   store_word(cs, dst, 0);
+   tu_cs_emit_pkt7(cs, CP_COND_REG_EXEC, 3);
+   tu_cs_emit(cs, CP_COND_REG_EXEC_0_MODE(REG_COMPARE_IMM) | reg);
+   tu_cs_emit(cs, expected);
+   tu_cs_emit(cs, 4);
+   store_word(cs, dst, 1);
+}
+
+static void
+scope_mailbox(tu_cs *cs, uint32_t tag, uint32_t kind)
+{
+   tu_cs_emit_pkt7(cs, CP_SCOPE_CNTL, 3);
+   tu_cs_emit(cs, a830_marker);
+   tu_cs_emit(cs, tag);
+   tu_cs_emit(cs, kind);
+}
+
+static void
+scope_marker(tu_cs *cs, uint32_t tag, uint32_t kind)
+{
+   scope_mailbox(cs, tag, kind);
+   tu_cs_emit_pkt7(cs, CP_SCOPE_CNTL, 1);
+   tu_cs_emit(cs, a830_sample);
+}
+
+static bool
+stage_surface_supported(const tu_cmd_buffer *cmd)
+{
+   const auto *pass = cmd->state.pass;
+   return pass && cmd->state.framebuffer && pass->subpass_count == 1 &&
+          !pass->has_fdm && pass->subpasses[0].samples <= 8;
+}
+
+// The stage mailbox is sampled around execution of the real draw IB. Both
+// the sysmem and GMEM paths use Render (3); the VSC pass uses VizPass (1).
+void
+tu_pil_stage_boundary(tu_cmd_buffer *cmd, tu_cs *cs, unsigned stage, bool end)
+{
+   if (!cmd->pil_context_active || !cmd->pil_sdk_draws)
+      return;
+   // Dispatch and standalone transfers run on the command stream outside a render pass.
+   if (stage == TU_PIL_STAGE_DISPATCH || stage == TU_PIL_STAGE_BLIT) {
+      if (!cmd->pil_stages || cmd->state.pass)
+         return;
+   } else if (cmd->pil_stages ? !stage_surface_supported(cmd) : (stage != 1 && stage != 3)) {
+      return;
+   }
+   VkResult result = tu_cs_reserve_space(cs, 6);
+   if (result != VK_SUCCESS) {
+      vk_command_buffer_set_error(&cmd->vk, result);
+      return;
+   }
+   const uint32_t event = end ? 2 : 1;
+   scope_marker(cs, (stage << 16) | event, 1);
+}
+
+/* The always-write mailbox takes pairs in reverse dword order. */
+template <size_t N> static void
+scope_data_packet(tu_cs *cs, const uint32_t (&words)[N])
+{
+   static_assert(N % 2 == 0);
+   for (unsigned i = 0; i < N; i += 2) {
+      tu_cs_emit_pkt7(cs, CP_SCOPE_CNTL, 3);
+      tu_cs_emit(cs, 2u << 28);
+      tu_cs_emit(cs, words[i + 1]);
+      tu_cs_emit(cs, words[i]);
+   }
+}
+
+// The SDK consumes NewBin (marker 2) before attaching subsequent stage indices.
+void
+tu_pil_bin(tu_cmd_buffer *cmd, tu_cs *cs, uint32_t x, uint32_t y, VkExtent2D bins)
+{
+   if (!cmd->pil_context_active || !cmd->pil_stages || !stage_surface_supported(cmd))
+      return;
+   VkResult rc = tu_cs_reserve_space(cs, 24);
+   if (rc != VK_SUCCESS) {
+      vk_command_buffer_set_error(&cmd->vk, rc);
+      return;
+   }
+   const uint32_t words[12] = {5, 2, x, y, 0, 0, bins.width, bins.height};
+   scope_data_packet(cs, words);
+}
+
+static void
+command_identity(tu_cs *cs, tu_cmd_buffer *cmd, bool end)
+{
+   const uint64_t handle = (uintptr_t)tu_cmd_buffer_to_handle(cmd);
+   const uint32_t words[12] = {5, end ? 9u : 8u, uint32_t(handle), uint32_t(handle >> 32),
+                               cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY,
+                               cmd->pil_context_draw};
+   scope_data_packet(cs, words);
+}
+
+/* v33 surface for a single subpass. Describe the selected render path
+ * before either the visibility pass or the first execution of the draw IB. */
+void
+tu_pil_surface(tu_cmd_buffer *cmd, tu_cs *cs, bool gmem, bool hw_binning,
+               uint32_t tiles, VkExtent2D tile_size)
+{
+   if (!cmd->pil_context_active || !cmd->pil_sdk_draws)
+      return;
+   const auto *pass = cmd->state.pass;
+   const auto *fb = cmd->state.framebuffer;
+   if (!pass || !fb || pass->subpass_count != 1 || (gmem && pass->has_fdm))
+      return;
+   const auto &subpass = pass->subpasses[0];
+   if (cmd->pil_stages ? !stage_surface_supported(cmd) : (subpass.color_count > 3 || subpass.samples > 8))
+      return;
+   uint32_t color_targets = 0, color_bytes = 0, tiled = 0, compressed = 0;
+   for (uint32_t i = 0; i < subpass.color_count; i++) {
+      uint32_t att = subpass.color_attachments[i].attachment;
+      if (att == VK_ATTACHMENT_UNUSED || !cmd->state.attachments[att])
+         continue;
+      const auto *view = cmd->state.attachments[att];
+      ++color_targets;
+      unsigned bytes = vk_format_get_blocksize(pass->attachments[att].format);
+      color_bytes = MAX2(color_bytes, bytes);
+      if (fdl_tile_mode(&view->image->layout[0], view->vk.base_mip_level))
+         tiled |= 4u;
+      if (view->view.ubwc_enabled)
+         compressed |= 4u;
+   }
+   uint32_t depth = 0, stencil = 0;
+   uint32_t ds = subpass.depth_stencil_attachment.attachment;
+   if (ds != VK_ATTACHMENT_UNUSED) {
+      auto format = pass->attachments[ds].format;
+      if (subpass.depth_used && vk_format_has_depth(format))
+         depth = vk_format_get_component_bits(format, UTIL_FORMAT_COLORSPACE_ZS, 0);
+      if (subpass.stencil_used && vk_format_has_stencil(format))
+         stencil = vk_format_get_component_bits(format, UTIL_FORMAT_COLORSPACE_ZS, 1);
+      const auto *view = cmd->state.attachments[ds];
+      const uint32_t aspects = (depth ? 2u : 0u) | (stencil ? 1u : 0u);
+      if (view && fdl_tile_mode(&view->image->layout[0], view->vk.base_mip_level))
+         tiled |= aspects;
+      if (view && view->view.ubwc_enabled)
+         compressed |= aspects;
+   }
+   const bool dynamic = cmd->pil_stages && pass == &cmd->dynamic_pass;
+   const uint64_t surface = dynamic ? cmd->pil_dynamic_surface : (uintptr_t)fb;
+   const uint64_t render_pass = dynamic ? 0 : (uintptr_t)pass;
+   const uint64_t cb = (uintptr_t)tu_cmd_buffer_to_handle(cmd);
+   const uint32_t views = MAX2(1u, util_bitcount(subpass.multiview_mask));
+   // These are the subpass's configured attachment transfers per bin.
+   // Conditional tile execution does not change the surface description.
+   uint32_t loads = 0, stores = 0;
+   if (gmem) {
+      for (uint32_t i = 0; i < pass->attachment_count; ++i) {
+         const auto &att = pass->attachments[i];
+         if (!att.gmem)
+            continue;
+         loads += att.load || att.load_stencil;
+         stores += att.store || att.store_stencil;
+      }
+   }
+   const uint32_t render_mode = gmem ? (hw_binning ? 1 : 2) : 0;
+   const uint32_t words[18] = {
+      3, fb->width, fb->height,
+      color_targets | (uint32_t(subpass.samples) << 4) | (stencil << 8) |
+         (depth << 16) | (color_bytes << 24),
+      tiles, tile_size.width, tile_size.height, uint32_t(surface), uint32_t(surface >> 32),
+      render_mode | (tiled << 15) | (compressed << 12), 0, views | ((gmem ? views : 0) << 16),
+      uint32_t(cb), uint32_t(cb >> 32), uint32_t(render_pass), uint32_t(render_pass >> 32),
+      loads | (stores << 16), 0,
+   };
+   VkResult result = tu_cs_reserve_space(cs, ARRAY_SIZE(words) * 2);
+   if (result != VK_SUCCESS) {
+      vk_command_buffer_set_error(&cmd->vk, result);
+      return;
+   }
+   scope_data_packet(cs, words);
+}
+
+static void
+bind_vertex_stream(tu_cs *cs, const scope_binding *item, unsigned pipe, bool restore)
+{
+   const auto &stream = item->layout.streams[pipe];
+   const unsigned base = pipe ? __DBGC_CFG_GBIF_BV_PERF_CNTR_BASE<A8XX>({}).reg :
+                                __DBGC_CFG_GBIF_BR_PERF_CNTR_BASE<A8XX>({}).reg;
+   tu_cs_emit_pkt4(cs, base, 3);
+   tu_cs_emit_qw(cs, item->source_iova + stream.payload_offset);
+   tu_cs_emit(cs, stream.capacity_records - 1);
+   if (!restore) {
+      scope_reg(cs, pipe ? DBGC_GBIF_BV_PERF_CNTR_WRITE_POINTER(A8XX).reg :
+                           DBGC_GBIF_BR_PERF_CNTR_WRITE_POINTER(A8XX).reg, 0);
+      tu_cs_emit_pkt7(cs, CP_WAIT_FOR_ME, 0);
+   }
+}
+
+// A830 mode 5 inherits the command stream's active CPs for this IB call.
+// Switch-back ambles embed the same words without nesting an IB.
+static constexpr uint32_t vertex_config_dwords = 121;
+// A830 vendor mode 5 combines scope mode 2 with its two default DBGC
+// configuration bits. Mode 2 alone accepts CP events but produces no records.
+static constexpr uint32_t a830_vertex_scope_config = 2u | (1u << 4) | (1u << 8);
+
+static void
+emit_vertex_config(tu_cs *cs, const scope_binding *item)
+{
+   /* Only the two VS clusters contribute to VERTEX_INSTRUCTIONS. Reset
+    * the other cluster triggers even if the preceding scope used them. */
+   struct register_range { uint16_t first, last; };
+   static constexpr register_range ranges[] = {
+      {0x701, 0x704}, {0x708, 0x70a}, {0x710, 0x716},
+      {0x7a1, 0x7a7}, {0x7a8, 0x7ac}, {0x7ad, 0x7c3}, {0x7c5, 0x7d3},
+   };
+   for (const auto &range : ranges) {
+      tu_cs_emit_pkt4(cs, range.first, range.last - range.first + 1);
+      for (unsigned reg = range.first; reg <= range.last; reg++) {
+         uint32_t value = 0;
+         if (reg == DBGC_CFG_PERF_TRIG_CLUSTER_SP_VS(A8XX).reg ||
+             reg == DBGC_CFG_BV_PERF_TRIG_CLUSTER_SP_VS(A8XX).reg)
+            value = 1;
+         else if (reg == DBGC_CFG_PERF_COUNTER_SEL_SP_VS(A8XX).reg)
+            value = item->sp_mask;
+         else if (reg == DBGC_CFG_BV_PERF_COUNTER_SEL_SP_VS(A8XX).reg)
+            value = item->bv_mask;
+         if (reg == 0x701 && item->cp_mask)
+            value |= 1;
+         else if (reg == 0x710)
+            value |= item->cp_mask;
+         tu_cs_emit(cs, value);
+      }
+   }
+   // The two header words are consumed before the list of user register pairs.
+   static constexpr uint16_t unselected[] = {
+      0x707, 0x70f, 0x720, 0x721, 0x722, 0x723, 0x724, 0x730, 0x731, 0x732, 0x740
+   };
+   tu_cs_emit_pkt7(cs, CP_NON_CONTEXT_REG_BUNCH, 2 + 2 * ARRAY_SIZE(unselected));
+   tu_cs_emit_qw(cs, 0);
+   for (unsigned reg : unselected) {
+      tu_cs_emit(cs, reg);
+      tu_cs_emit(cs, 0);
+   }
+   /* SDK mode-5 options 0xd5/0xd7 both request bit 6. The provider
+    * includes that bit in both timestamp-trigger selections. */
+   scope_reg(cs, 0x742, 0x12);
+   scope_reg(cs, 0x743, 0x12);
+   scope_reg(cs, 0x7a0, a830_vertex_scope_config);
+   scope_reg(cs, 0x700, a830_vertex_scope_config);
+
+   /* The A830 producer uses 64 entries per batch for four leased lanes.
+    * Rewriting the start command while active would reset the producer. */
+   constexpr uint32_t batch = 64;
+   constexpr uint32_t start = (batch << 8) | 0x10;
+   tu_cs_emit_pkt7(cs, CP_COND_REG_EXEC, 3);
+   tu_cs_emit(cs, CP_COND_REG_EXEC_0_MODE(REG_COMPARE_IMM) | 0x7d5);
+   tu_cs_emit(cs, start);
+   tu_cs_emit(cs, 1);
+   // The conditional skips either the NOP header or both register writes.
+   tu_cs_emit_pkt7(cs, CP_NOP, 4);
+   scope_reg(cs, 0x7d5, start);
+   scope_reg(cs, 0x754, start);
+   tu_cs_emit_pkt7(cs, CP_SCOPE_CNTL, 3);
+   tu_cs_emit(cs, 4u << 28);
+   tu_cs_emit(cs, (2u << 16) | batch);
+   tu_cs_emit(cs, 0);
+   tu_cs_emit_pkt7(cs, CP_SCOPE_CNTL, 3);
+   tu_cs_emit(cs, a830_marker);
+   tu_cs_emit(cs, 0x3fffff);
+   tu_cs_emit(cs, 2);
+}
+
+static void
+stop_vertex_scope(tu_cs *cs, uint64_t cursor, bool final, bool command_marker = true)
+{
+   if (command_marker)
+      scope_marker(cs, 0x70001, 1);
+   if (final) {
+      tu_cs_emit_wfi(cs);
+      tu_cs_emit_pkt7(cs, CP_WAIT_FOR_ME, 0);
+      tu_cs_emit_pkt7(cs, CP_SCOPE_CNTL, 1);
+      tu_cs_emit(cs, 5u << 28);
+   }
+   tu_cs_emit_pkt7(cs, CP_SCOPE_CNTL, 1);
+   tu_cs_emit(cs, a830_drain);
+   scope_cursor(cs, false, cursor);
+   scope_reg(cs, 0x754, 1);
+   scope_reg(cs, 0x7d5, 1);
+}
+
+static tu_cs_entry
+original_amble(tu_cmd_buffer *cmd, bool away)
+{
+   if (!cmd->pil_latency_ambles)
+      return {};
+   return away ? cmd->device->switch_away_amble_entry : cmd->device->switch_back_amble_entry;
+}
+
+/* Compose the existing Turnip callback inline. These command streams may run
+ * in a firmware amble where another level of IB dispatch is not available. */
+static VkResult
+make_scope_ambles(tu_cmd_buffer *cmd, scope_binding *item, tu_cs_entry (&entries)[2][2])
+{
+   for (unsigned pipe = 0; pipe < 2; pipe++) {
+      for (unsigned away = 0; away < 2; away++) {
+         const auto base = original_amble(cmd, away);
+         tu_cs sub;
+         VkResult rc = tu_cs_begin_sub_stream(&cmd->sub_cs, base.size / 4 + 256, &sub);
+         if (rc != VK_SUCCESS)
+            return rc;
+         if (base.size)
+            tu_cs_emit_array(&sub, (const uint32_t *)((const uint8_t *)base.bo->map + base.offset),
+                             base.size / 4);
+         if (away)
+            stop_vertex_scope(&sub, item->source_iova + saved_offset + 4 * pipe, false);
+         else {
+            bind_vertex_stream(&sub, item, pipe, true);
+            tu_cs_emit_wfi(&sub);
+            tu_cs_emit_pkt7(&sub, CP_WAIT_FOR_ME, 0);
+            emit_vertex_config(&sub, item);
+            scope_cursor(&sub, true, item->source_iova + saved_offset + 4 * pipe);
+            scope_marker(&sub, 0x70002, 1);
+         }
+         store_word(&sub, item->source_iova + saved_offset + 16 + 4 * (2 * pipe + away), 1);
+         entries[pipe][away] = tu_cs_end_sub_stream(&cmd->sub_cs, &sub);
+      }
+   }
+   return VK_SUCCESS;
+}
+
+/* Install both user callbacks as a pair for each physical CP. Keep the bin
+ * preamble independent. Return the stream to its normal patchable BR mode. */
+static VkResult
+scope_context_boundary(tu_cmd_buffer *cmd, scope_binding *item, bool end,
+                       bool resume_queue = false)
+{
+   tu_cs_entry config{}, entries[2][2]{};
+   if (!end) {
+      tu_cs sub;
+      VkResult rc = tu_cs_begin_sub_stream(&cmd->sub_cs, vertex_config_dwords, &sub);
+      if (rc != VK_SUCCESS)
+         return rc;
+      emit_vertex_config(&sub, item);
+      config = tu_cs_end_sub_stream(&cmd->sub_cs, &sub);
+      assert(config.size == vertex_config_dwords * sizeof(uint32_t));
+      rc = make_scope_ambles(cmd, item, entries);
+      if (rc != VK_SUCCESS)
+         return rc;
+   }
+   auto *cs = &cmd->cs;
+   VkResult rc = tu_cs_reserve_space(cs, 640);
+   if (rc != VK_SUCCESS)
+      return rc;
+   if (!end && !resume_queue) {
+      for (unsigned i = 0; i < 4; i++)
+         store_word(cs, item->source_iova + 192 + 16 * i + 8, 0);
+      // A serial primary may run only BR. Initialise skipped-pipe status here
+      // so a later execution cannot reuse an earlier valid cursor or witness.
+      for (unsigned pipe = 0; pipe < 2; pipe++) {
+         store_word(cs, item->source_iova + item->layout.streams[pipe].status_offset + 8, 0);
+         store_word(cs, item->source_iova + saved_offset + 32 + 4 * pipe, 0);
+         for (unsigned kind = 0; kind < 2; kind++)
+            store_word(cs, item->source_iova + saved_offset + 16 + 4 * (2 * pipe + kind), 0);
+      }
+      tu_cs_emit_pkt7(cs, CP_WAIT_MEM_WRITES, 0);
+   }
+   // A serial pass has no BV work. Starting its BV monitor unconditionally
+   // lets BV reach the shared scope shutdown while BR is rendering the tile.
+   // Use the same submit-time thread selection as the surrounding commands.
+   if (cmd->device->pil_scope->sdk)
+      tu7_set_thread_both_patchpoint(cmd, cs);
+   else
+      tu7_thread_control(cs, CP_SET_THREAD_BOTH);
+   for (unsigned pipe = 0; pipe < 2; pipe++) {
+      const uint64_t saved = item->source_iova + saved_offset + 4 * pipe;
+      const uint64_t final = item->source_iova + item->layout.streams[pipe].status_offset + 8;
+      tu_cond_exec_start(cs, CP_COND_REG_EXEC_0_MODE(THREAD_MODE) |
+                         (pipe ? CP_COND_REG_EXEC_0_BV : CP_COND_REG_EXEC_0_BR));
+      if (!end && !resume_queue) {
+         const uint64_t data = item->source_iova + item->layout.streams[pipe].payload_offset;
+         store_word(cs, data, 0xf1aa00c5);
+         store_word(cs, saved, 0);
+         store_word(cs, final, UINT32_MAX);
+         tu_cs_emit_pkt7(cs, CP_WAIT_MEM_WRITES, 0);
+      } else if (end) {
+         if (item->kind == scope_kind::command && cmd->device->pil_scope->sdk)
+            command_identity(cs, cmd, true);
+         stop_vertex_scope(cs, final, true, item->kind == scope_kind::command && !cmd->device->pil_scope->sdk);
+         store_word(cs, item->source_iova + saved_offset + 32 + 4 * pipe, 1);
+      }
+      for (unsigned away = 0; away < 2; away++)
+         set_user_amble(cs, end ? original_amble(cmd, away) : entries[pipe][away], away);
+      if (!end)
+         bind_vertex_stream(cs, item, pipe, false);
+      tu_cond_exec_end(cs);
+   }
+   if (!end) {
+      tu_cs_emit_wfi(cs);
+      tu_cs_emit_pkt7(cs, CP_WAIT_FOR_ME, 0);
+      tu_cs_emit_ib(cs, &config);
+      for (unsigned pipe = 0; pipe < 2; pipe++) {
+         tu_cond_exec_start(cs, CP_COND_REG_EXEC_0_MODE(THREAD_MODE) |
+                            (pipe ? CP_COND_REG_EXEC_0_BV : CP_COND_REG_EXEC_0_BR));
+         if (resume_queue)
+            scope_cursor(cs, true, item->source_iova + item->layout.streams[pipe].status_offset + 8);
+         if (item->kind == scope_kind::command && cmd->device->pil_scope->sdk)
+            command_identity(cs, cmd, false);
+         if (item->kind == scope_kind::queue)
+            scope_marker(cs, resume_queue ? 0x80002 : 0x80001, 1);
+         else if (!cmd->device->pil_scope->sdk)
+            scope_marker(cs, 0x70000, 1);
+         const uint64_t check = item->source_iova + 128 + 32 * pipe;
+         const uint32_t base = pipe ? 0x747 : 0x744;
+         const uint64_t data = item->source_iova + item->layout.streams[pipe].payload_offset;
+         match_config(cs, base, uint32_t(data), check);
+         match_config(cs, base + 1, uint32_t(data >> 32), check + 4);
+         match_config(cs, pipe ? 0x7c9 : 0x7b1, pipe ? item->bv_mask : item->sp_mask, check + 8);
+         match_config(cs, 0x7d5, 0x4010, check + 12);
+         match_config(cs, 0x7a0, a830_vertex_scope_config, check + 16);
+         tu_cond_exec_end(cs);
+      }
+   }
+   tu7_set_thread_br_patchpoint(cmd, cs, false);
+   return tu_cs_get_status(cs);
+}
+
+static VkResult
+allocate_context(tu_device *dev, vk_object_base *parent, scope_binding *item)
+{
+   auto *state = dev->pil_scope;
+   for (unsigned i = 0; i < state->count; ++i) {
+      const unsigned j = state->sdk ? state->request_order[i] : i;
+      const auto &lane = vertex_lanes[j];
+      const unsigned stream = state->stream_ids[j];
+      if (stream == UINT32_MAX)
+         return VK_ERROR_FEATURE_NOT_PRESENT;
+      item->lanes[i] = {lane.group, lane.selector, stream};
+      if (lane.group == 0) {
+         if (stream >= 14)
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+         item->cp_mask = 1u << stream;
+      } else if (lane.group == 10 || lane.group == 49) {
+         const bool bv = lane.group == 49;
+         const unsigned slot = stream - (bv ? 171 : 95);
+         if (slot >= (bv ? 12u : 24u))
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+         (bv ? item->bv_mask : item->sp_mask) |= 1u << slot;
+      }
+   }
+   tu_bo *bo = nullptr;
+   VkResult rc = tu_bo_init_new(dev, parent, &bo, context_size + 64,
+                                TU_BO_ALLOC_INTERNAL_RESOURCE, "PIL scope context");
+   if (rc != VK_SUCCESS)
+      return rc;
+   rc = tu_bo_map(dev, bo, nullptr);
+   if (rc != VK_SUCCESS) {
+      tu_bo_finish(dev, bo);
+      return rc;
+   }
+   memset(bo->map, 0, context_size + 64);
+   tu_bo_sync_cache(dev, bo, 0, context_size + 64, TU_MEM_SYNC_CACHE_TO_GPU);
+   item->layout = {0, 2, {{96, context_header, context_capacity},
+                           {112, context_header + context_capacity * 16, context_capacity}},
+                   state->count, item->lanes};
+   item->size = context_size + 64;
+   item->source = bo;
+   item->source_iova = bo->iova;
+   return VK_SUCCESS;
+}
+
+static VkResult
+arm_context(VkCommandBuffer handle, tu_scope_monitor *monitor)
+{
+   VK_FROM_HANDLE(tu_cmd_buffer, cmd, handle);
+   if (!recording(cmd) || !cmd->device->pil_scope || cmd->state.pass ||
+       cmd->state.suspend_resume != SR_NONE || cmd->deferred_recording)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   if (cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
+       (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) ||
+       (!cmd->device->physical_device->has_preemption ||
+        cmd->device->physical_device->dev_id.chip_id != 0x44050000))
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+   auto *state = cmd->device->pil_scope;
+   std::lock_guard<std::mutex> guard(state->lock);
+   auto *item = *find(state, monitor);
+   if (!state->enabled || !item || item->kind != scope_kind::command || item->target != cmd ||
+       item->recorded || item->source || cmd->pil_context_bo)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   VkResult rc = allocate_context(cmd->device, &cmd->vk.base, item);
+   if (rc != VK_SUCCESS)
+      return rc;
+   tu_bo *bo = tu_bo_get_ref(item->source);
+   cmd->pil_context_bo = bo;
+   ++state->recordings;
+   cmd->pil_context_active = true;
+   cmd->pil_context_draw = 0;
+   cmd->pil_sdk_draws = false;
+   cmd->pil_stages = false;
+   cmd->pil_frame_delimiter = false;
+   rc = scope_context_boundary(cmd, item, false);
+   if (rc != VK_SUCCESS)
+      vk_command_buffer_set_error(&cmd->vk, rc);
+   return rc;
+}
+
+static uint32_t VKAPI_CALL
+command_end(VkCommandBuffer command, tu_scope_monitor *monitor)
+{
+   VK_FROM_HANDLE(tu_cmd_buffer, cmd, command);
+   if (!recording(cmd) || !cmd->device->pil_scope)
+      return invalid;
+   auto *state = cmd->device->pil_scope;
+   std::lock_guard<std::mutex> guard(state->lock);
+   auto **link = find(state, monitor);
+   if (!*link || (*link)->kind != scope_kind::command || (*link)->target != cmd || (*link)->recorded)
+      return invalid;
+   const auto &draws = (*link)->draws;
+   const bool valid = !draws.failed && draws.ordinal == draws.count;
+   if (valid && (*link)->source && !cmd->state.pass && cmd->state.suspend_resume == SR_NONE) {
+      if (cmd->pil_context_active) {
+         VkResult rc = scope_context_boundary(cmd, *link, true);
+         if (rc != VK_SUCCESS) {
+            vk_command_buffer_set_error(&cmd->vk, rc);
+            return unavailable;
+         }
+      }
+      cmd->pil_context_active = false;
+      /* Make producer writes available to the command processor copy after
+       * this primary. CP_MEMCPY itself reads sysmem. */
+      auto *cache = &cmd->state.cache;
+      TU_CALLX(cmd->device, tu_flush_for_access)(cache, TU_ACCESS_NONE, TU_ACCESS_SYSMEM_READ);
+      cache->flush_bits |= TU_CMD_FLAG_CCU_CLEAN_COLOR | TU_CMD_FLAG_CACHE_CLEAN |
+                           TU_CMD_FLAG_WAIT_MEM_WRITES | TU_CMD_FLAG_WAIT_FOR_IDLE |
+                           TU_CMD_FLAG_WAIT_FOR_ME;
+      TU_CALLX(cmd->device, tu_emit_cache_flush)(cmd);
+      cmd->pil_draw_slots = nullptr;
+      (*link)->recorded = true;
+      return success;
+   }
+   if (cmd->pil_context_bo)
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_INITIALIZATION_FAILED);
+   const bool missing_barrier = (*link)->source != nullptr;
+   erase(cmd->device, link);
+   return valid && !missing_barrier ? success : unavailable;
+}
+
+void
+tu_pil_cancel_command(tu_cmd_buffer *cmd)
+{
+   auto *state = cmd->device->pil_scope;
+   std::lock_guard<std::mutex> guard(state->lock);
+   if (cmd->pil_context_bo) {
+      tu_bo_finish(cmd->device, cmd->pil_context_bo);
+      cmd->pil_context_bo = nullptr;
+      cmd->pil_context_active = false;
+      assert(state->recordings > 0);
+      if (!--state->recordings && !state->enabled)
+         release_leases(cmd->device);
+   }
+   for (auto **link = &state->bindings; *link; link = &(*link)->next) {
+      if ((*link)->kind == scope_kind::command && (*link)->target == cmd) {
+         /* A fence waiter may reset this primary before the submit thread
+          * has published its timestamp. Keep the pinned binding alive and
+          * stop using the Vulkan command buffer immediately. */
+         if ((*link)->preparing) {
+            cmd->pil_draw_slots = nullptr;
+            (*link)->draws.buffer = VK_NULL_HANDLE;
+            (*link)->target = nullptr;
+            (*link)->recorded = false;
+            return;
+         }
+         erase(cmd->device, link);
+         return;
+      }
+   }
+}
+
+/* Keep both marker CBs and the atlas until PI 88 consumes the completed queue
+ * interval. Submit directly to this ICD, with a private fence for each endpoint. */
+/* Retain one kernel-generated KGSL profiling sample per real submission.
+ * The v33 type-4 record stores the five 64-bit KGSL timing fields verbatim. */
+static tu_bo *
+make_submit_clock(tu_device *dev, vk_object_base *parent)
+{
+   tu_bo *clock = nullptr;
+   if (tu_bo_init_new(dev, parent, &clock, 4096, TU_BO_ALLOC_INTERNAL_RESOURCE,
+                      "PIL submission timing") != VK_SUCCESS)
+      return nullptr;
+   if (tu_bo_map(dev, clock, nullptr) != VK_SUCCESS) {
+      tu_bo_finish(dev, clock);
+      return nullptr;
+   }
+   memset(clock->map, 0, 40);
+   tu_bo_sync_cache(dev, clock, 0, 40, TU_MEM_SYNC_CACHE_TO_GPU);
+   return clock;
+}
+
+static VkResult
+write_submit_prefix(tu_device *dev, tu_bo *dst, tu_bo *clock, uint32_t submit_id)
+{
+   if (!clock)
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+   tu_bo_sync_cache(dev, clock, 0, 40, TU_MEM_SYNC_CACHE_FROM_GPU);
+   uint64_t timing[5];
+   memcpy(timing, clock->map, sizeof(timing));
+   if (!timing[2] || !timing[3] || !timing[4])
+      return VK_ERROR_UNKNOWN;
+   uint32_t prefix[24] = {5, 4};
+   memcpy(prefix + 2, timing, sizeof(timing));
+   prefix[12] = 5;
+   prefix[13] = 6;
+   prefix[14] = submit_id;
+   prefix[15] = 33;
+   prefix[17] = 1;
+   memcpy(dst->map, prefix, sizeof(prefix));
+   return VK_SUCCESS;
+}
+
+struct queue_capture {
+   tu_device *device;
+   tu_bo *clock;
+   uint32_t submit_id;
+   VkCommandPool pool;
+   VkCommandBuffer commands[2];
+   VkFence fences[2];
+   unsigned submitted;
+   tu_bo *atlas;
+   tu_scope_submission *slot;
+};
+
+static VkResult
+queue_capture_ready(void *opaque, VkBool32 wait)
+{
+   auto *capture = static_cast<queue_capture *>(opaque);
+   if (!capture->submitted)
+      return VK_NOT_READY;
+   auto &vk = capture->device->vk.dispatch_table;
+   VkDevice dev = tu_device_to_handle(capture->device);
+   VkFence fence = capture->fences[capture->submitted - 1];
+   return wait ? vk.WaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX) : vk.GetFenceStatus(dev, fence);
+}
+
+static VkResult
+queue_capture_prefix(void *opaque)
+{
+   auto *capture = static_cast<queue_capture *>(opaque);
+   return write_submit_prefix(capture->device, capture->atlas, capture->clock, capture->submit_id);
+}
+
+static void
+free_queue_capture(void *opaque)
+{
+   auto *capture = static_cast<queue_capture *>(opaque);
+   auto &vk = capture->device->vk.dispatch_table;
+   VkDevice dev = tu_device_to_handle(capture->device);
+   if (capture->submitted)
+      queue_capture_ready(capture, VK_TRUE);
+   for (VkFence fence : capture->fences)
+      if (fence)
+         vk.DestroyFence(dev, fence, nullptr);
+   if (capture->pool)
+      vk.DestroyCommandPool(dev, capture->pool, nullptr);
+   if (capture->clock)
+      tu_bo_finish(capture->device, capture->clock);
+   if (capture->atlas)
+      tu_bo_finish(capture->device, capture->atlas);
+   delete capture;
+}
+
+static void
+discard_queue_capture(scope_binding *item)
+{
+   queue_capture *capture = item->queue_capture_state;
+   item->queue_capture_state = nullptr;
+   if (capture->slot)
+      tu_scope_cancel(item->monitor, capture->slot);
+   else
+      free_queue_capture(capture);
+}
+
+static VkResult
+submit_queue_marker(tu_queue *queue, queue_capture *capture, unsigned index)
+{
+   const VkSubmitInfo submit = {
+      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+      .commandBufferCount = 1,
+      .pCommandBuffers = &capture->commands[index],
+   };
+   VkResult rc = queue->device->vk.dispatch_table.QueueSubmit(
+      tu_queue_to_handle(queue), 1, &submit, capture->fences[index]);
+   if (rc == VK_SUCCESS)
+      capture->submitted = index + 1;
+   return rc;
+}
+
+static VkResult
+prepare_queue_capture(tu_queue *queue, scope_binding *item)
+{
+   auto *dev = queue->device;
+   VkDevice handle = tu_device_to_handle(dev);
+   auto &vk = dev->vk.dispatch_table;
+   auto *capture = new (std::nothrow) queue_capture{};
+   if (!capture)
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   item->queue_capture_state = capture;
+   capture->device = dev;
+   VkResult rc = allocate_context(dev, &queue->vk.base, item);
+   if (rc != VK_SUCCESS)
+      return rc;
+   capture->atlas = tu_bo_get_ref(item->source);
+   capture->clock = make_submit_clock(dev, &queue->vk.base);
+   if (!capture->clock)
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   const VkCommandPoolCreateInfo pool = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+      .flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT,
+      .queueFamilyIndex = queue->vk.queue_family_index,
+   };
+   rc = vk.CreateCommandPool(handle, &pool, nullptr, &capture->pool);
+   if (rc != VK_SUCCESS)
+      return rc;
+   const VkCommandBufferAllocateInfo alloc = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = capture->pool,
+      .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 2,
+   };
+   rc = vk.AllocateCommandBuffers(handle, &alloc, capture->commands);
+   if (rc != VK_SUCCESS)
+      return rc;
+   for (VkCommandBuffer cmd : capture->commands)
+      tu_cmd_buffer_from_handle(cmd)->pil_queue_marker = true;
+   tu_cmd_buffer_from_handle(capture->commands[0])->pil_queue_clock = capture->clock;
+   tu_cmd_buffer_from_handle(capture->commands[0])->pil_queue_submit_id = &capture->submit_id;
+   const VkCommandBufferBeginInfo begin_info = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                                                .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+   const VkFenceCreateInfo fence = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+   for (unsigned i = 0; i < 2; ++i) {
+      auto cmd = capture->commands[i];
+      rc = vk.CreateFence(handle, &fence, nullptr, &capture->fences[i]);
+      if (rc == VK_SUCCESS)
+         rc = vk.BeginCommandBuffer(cmd, &begin_info);
+      if (rc == VK_SUCCESS)
+         rc = scope_context_boundary(tu_cmd_buffer_from_handle(cmd), item, false, i == 1);
+      if (rc == VK_SUCCESS)
+         rc = scope_context_boundary(tu_cmd_buffer_from_handle(cmd), item, true);
+      if (rc == VK_SUCCESS)
+         rc = vk.EndCommandBuffer(cmd);
+      if (rc != VK_SUCCESS)
+         return rc;
+   }
+   const tu_scope_native native = {capture, queue_capture_ready, free_queue_capture, nullptr, queue_capture_prefix};
+   capture->slot = tu_scope_prepare_native(item->monitor, capture->atlas->map, item->size,
+                                            &native, &item->layout);
+   if (!capture->slot)
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   return submit_queue_marker(queue, capture, 0);
+}
+
+static uint32_t VKAPI_CALL
+queue_begin(VkQueue handle, tu_scope_monitor *monitor)
+{
+   VK_FROM_HANDLE(tu_queue, queue, handle);
+   if (!queue || queue->type != TU_QUEUE_GFX || (queue->vk.flags & VK_DEVICE_QUEUE_CREATE_PROTECTED_BIT))
+      return invalid;
+   auto *dev = queue->device;
+   uint32_t status = begin(dev, scope_kind::queue, queue, monitor);
+   if (status != success)
+      return status;
+   auto *state = dev->pil_scope;
+   std::unique_lock<std::mutex> guard(state->lock);
+   if (!state->sdk)
+      return success;
+   auto *item = *find(state, monitor);
+   item->preparing++;
+   guard.unlock();
+   VkResult rc = prepare_queue_capture(queue, item);
+   guard.lock();
+   item->preparing--;
+   if (rc != VK_SUCCESS)
+      erase(dev, find(state, monitor));
+   return rc == VK_SUCCESS ? success : unavailable;
+}
+
+static uint32_t VKAPI_CALL
+queue_end(VkQueue handle, tu_scope_monitor *monitor, VkFence submission)
+{
+   VK_FROM_HANDLE(tu_queue, queue, handle);
+   VK_FROM_HANDLE(vk_fence, fence, submission);
+   if (!queue || !queue->device->pil_scope || (fence && fence->base.device != &queue->device->vk))
+      return invalid;
+   auto *dev = queue->device;
+   auto *state = dev->pil_scope;
+   std::unique_lock<std::mutex> guard(state->lock);
+   auto *item = *find(state, monitor);
+   if (!item || item->target != queue || item->kind != scope_kind::queue || item->completion || item->ending)
+      return invalid;
+   if (item->preparing)
+      return unavailable;
+   if (item->queue_capture_state) {
+      auto *capture = item->queue_capture_state;
+      item->preparing++;
+      guard.unlock();
+      VkResult rc = submit_queue_marker(queue, capture, 1);
+      guard.lock();
+      item->preparing--;
+      if (rc == VK_SUCCESS) {
+         rc = tu_scope_commit(monitor, capture->slot);
+         if (rc == VK_SUCCESS)
+            item->queue_capture_state = nullptr;
+      }
+      erase(dev, find(state, monitor));
+      return rc == VK_SUCCESS ? success : unavailable;
+   }
+   VkDevice device = tu_device_to_handle(dev);
+   const VkFenceCreateInfo info = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+   VkFence own;
+   auto &vk = dev->vk.dispatch_table;
+   if (vk.CreateFence(device, &info, nullptr, &own) != VK_SUCCESS)
+      return unavailable;
+   item->ending = true;
+   guard.unlock();
+   /* Called after the application's submit, under Vulkan queue external synchronization. */
+   VkResult rc = vk.QueueSubmit(handle, 0, nullptr, own);
+   guard.lock();
+   item->ending = false;
+   if (rc != VK_SUCCESS) {
+      vk.DestroyFence(device, own, nullptr);
+      return unavailable;
+   }
+   item->completion = own;
+   return success;
+}
+
+static VkResult
+poll_queue(VkQueue handle, tu_scope_monitor *monitor)
+{
+   VK_FROM_HANDLE(tu_queue, queue, handle);
+   if (!queue || !queue->device->pil_scope)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   auto *dev = queue->device;
+   std::lock_guard<std::mutex> guard(dev->pil_scope->lock);
+   auto **link = find(dev->pil_scope, monitor);
+   if (!*link || (*link)->kind != scope_kind::queue || (*link)->target != queue)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   VkResult rc = completed(dev, *link);
+   if (rc == VK_SUCCESS || rc == VK_ERROR_DEVICE_LOST)
+      erase(dev, link);
+   return rc;
+}
+
+static VkResult
+emit_phase_marker(tu_cmd_buffer *cmd, tu_buffer *dst, VkDeviceSize offset, uint32_t tag)
+{
+   /* Flush once outside the predicates. Dropping a cache dependency when
+    * the GPU skips one phase would affect commands after the marker. */
+   auto *cache = &cmd->state.renderpass_cache;
+   TU_CALLX(cmd->device, tu_flush_for_access)(cache, TU_ACCESS_NONE, TU_ACCESS_SYSMEM_WRITE);
+   if (cache->flush_bits)
+      cache->flush_bits |= TU_CMD_FLAG_WAIT_FOR_IDLE;
+   TU_CALLX(cmd->device, tu_emit_cache_flush_renderpass)(cmd);
+
+   const unsigned modes[] = {CP_COND_REG_EXEC_0_GMEM | CP_COND_REG_EXEC_0_SYSMEM,
+                             CP_COND_REG_EXEC_0_BINNING};
+   auto *cs = &cmd->draw_cs;
+   for (unsigned i = 0; i < ARRAY_SIZE(modes); i++) {
+      tu_cond_exec_start(cs, CP_COND_REG_EXEC_0_MODE(RENDER_MODE) | modes[i]);
+      tu_cs_emit_pkt7(cs, CP_MEM_WRITE, 3);
+      tu_cs_emit_qw(cs, vk_buffer_address(&dst->vk, offset + 4 * i));
+      tu_cs_emit(cs, tag);
+      tu_cond_exec_end(cs);
+   }
+   TU_CALLX(cmd->device, tu_flush_for_access)(cache, TU_ACCESS_CP_WRITE, TU_ACCESS_NONE);
+   return tu_cs_get_status(&cmd->draw_cs);
+}
+
+static VkResult
+phase_marker(VkCommandBuffer command, tu_scope_monitor *monitor, VkBuffer buffer,
+             VkDeviceSize offset, uint32_t tag)
+{
+   VK_FROM_HANDLE(tu_cmd_buffer, cmd, command);
+   VK_FROM_HANDLE(tu_buffer, dst, buffer);
+   if (!recording(cmd) || !cmd->state.pass || !cmd->device->pil_scope || !dst ||
+       dst->vk.base.device != &cmd->device->vk || !(dst->vk.usage & VK_BUFFER_USAGE_TRANSFER_DST_BIT) ||
+       (dst->vk.create_flags & (VK_BUFFER_CREATE_SPARSE_BINDING_BIT | VK_BUFFER_CREATE_PROTECTED_BIT)) ||
+       !dst->bo || (offset & 3) || offset > dst->vk.size || dst->vk.size - offset < 8)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   auto *state = cmd->device->pil_scope;
+   std::lock_guard<std::mutex> guard(state->lock);
+   auto *item = *find(state, monitor);
+   if (!item || item->target != cmd || item->kind != scope_kind::command)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   return emit_phase_marker(cmd, dst, offset, tag);
+}
+
+static VkResult
+arm_draw_slots(VkCommandBuffer command, tu_scope_monitor *monitor, VkBuffer buffer,
+               VkDeviceSize offset, uint32_t count)
+{
+   VK_FROM_HANDLE(tu_cmd_buffer, cmd, command);
+   VK_FROM_HANDLE(tu_buffer, dst, buffer);
+   if (!recording(cmd) || !cmd->device->pil_scope || !dst || !dst->bo ||
+       dst->vk.base.device != &cmd->device->vk || !(dst->vk.usage & VK_BUFFER_USAGE_TRANSFER_DST_BIT) ||
+       (dst->vk.create_flags & (VK_BUFFER_CREATE_SPARSE_BINDING_BIT | VK_BUFFER_CREATE_PROTECTED_BIT)) ||
+       (offset & 3) || !count || count > UINT32_MAX / 2 ||
+       offset > dst->vk.size || count > (dst->vk.size - offset) / 16)
+      return VK_ERROR_INITIALIZATION_FAILED;
+
+   auto *state = cmd->device->pil_scope;
+   std::lock_guard<std::mutex> guard(state->lock);
+   auto *item = *find(state, monitor);
+   if (!item || item->kind != scope_kind::command || item->target != cmd || cmd->pil_draw_slots)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   item->draws = {buffer, offset, count, 0, false, 0};
+   cmd->pil_draw_slots = &item->draws;
+   return VK_SUCCESS;
+}
+
+static VkResult
+arm_cursors(VkCommandBuffer handle, tu_scope_monitor *monitor, VkBuffer buffer, VkDeviceSize offset)
+{
+   VK_FROM_HANDLE(tu_cmd_buffer, cmd, handle);
+   VK_FROM_HANDLE(tu_buffer, dst, buffer);
+   if (!recording(cmd) || !cmd->device->pil_scope || !dst ||
+       dst->vk.base.device != &cmd->device->vk || !(dst->vk.usage & VK_BUFFER_USAGE_TRANSFER_DST_BIT) ||
+       (dst->vk.create_flags & (VK_BUFFER_CREATE_SPARSE_BINDING_BIT | VK_BUFFER_CREATE_PROTECTED_BIT)) ||
+       !dst->bo || (offset & 3) || offset > dst->vk.size)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   if (cmd->device->physical_device->dev_id.chip_id != 0x44050000 ||
+       cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
+       (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT))
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+
+   auto *state = cmd->device->pil_scope;
+   std::lock_guard<std::mutex> guard(state->lock);
+   auto *item = *find(state, monitor);
+   if (!item || item->kind != scope_kind::command || item->target != cmd || cmd->pil_draw_slots != &item->draws ||
+       item->draws.ordinal || item->draws.cursor_iova)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   auto &slots = item->draws;
+   const VkDeviceSize size = VkDeviceSize(slots.count) * 32;
+   if (size > dst->vk.size - offset)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   const uint64_t addr = vk_buffer_address(&dst->vk, offset);
+   const uint64_t markers = vk_buffer_address(&tu_buffer_from_handle(slots.buffer)->vk, slots.offset);
+   if (addr < markers + VkDeviceSize(slots.count) * 16 && markers < addr + size)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   slots.cursor_iova = addr;
+   return VK_SUCCESS;
+}
+
+/* A830 SQE scope operation 8 waits for pending writes and stores the
+ * executing pipe's 32-bit LOPC cursor to its provided GPU address. Render
+ * mode and CP thread are independent, especially with serial binning. */
+static void
+save_draw_cursors(tu_cs *cs, uint64_t addr)
+{
+   const unsigned modes[] = {CP_COND_REG_EXEC_0_GMEM | CP_COND_REG_EXEC_0_SYSMEM,
+                             CP_COND_REG_EXEC_0_BINNING};
+   const unsigned pipes[] = {CP_COND_REG_EXEC_0_BR, CP_COND_REG_EXEC_0_BV};
+   for (unsigned mode = 0; mode < ARRAY_SIZE(modes); ++mode) {
+      tu_cond_exec_start(cs, CP_COND_REG_EXEC_0_MODE(RENDER_MODE) | modes[mode]);
+      for (unsigned pipe = 0; pipe < ARRAY_SIZE(pipes); ++pipe) {
+         tu_cond_exec_start(cs, CP_COND_REG_EXEC_0_MODE(THREAD_MODE) | pipes[pipe]);
+         tu_cs_emit_pkt7(cs, CP_SCOPE_CNTL, 3);
+         tu_cs_emit(cs, a830_save_cursor);
+         tu_cs_emit_qw(cs, addr + 4 * (2 * mode + pipe));
+         tu_cond_exec_end(cs);
+      }
+      tu_cond_exec_end(cs);
+   }
+}
+
+void
+tu_pil_draw_boundary(tu_cmd_buffer *cmd, bool end)
+{
+   // Vulkan externally synchronizes command-buffer recording and resetting.
+   if (cmd->pil_context_active && !cmd->pil_stages && cmd->state.pass) {
+      // Distinct private marker for each draw boundary in each render mode.
+      // Physical BR can also execute binning. Keep the mode in the marker ID.
+      if (cmd->pil_context_draw >= 0x10000) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_TOO_MANY_OBJECTS);
+         return;
+      }
+      VkResult rc = tu_cs_reserve_space(&cmd->draw_cs, 256);
+      if (rc != VK_SUCCESS) {
+         vk_command_buffer_set_error(&cmd->vk, rc);
+         return;
+      }
+      const uint32_t modes[] = {CP_COND_REG_EXEC_0_GMEM | CP_COND_REG_EXEC_0_SYSMEM,
+                                CP_COND_REG_EXEC_0_BINNING};
+      for (unsigned phase = 0; phase < ARRAY_SIZE(modes); phase++) {
+         tu_cond_exec_start(&cmd->draw_cs, CP_COND_REG_EXEC_0_MODE(RENDER_MODE) | modes[phase]);
+         if (!end && cmd->pil_context_draw == 0) {
+            for (unsigned pipe = 0; pipe < 2; pipe++) {
+               auto *cs = &cmd->draw_cs;
+               tu_cond_exec_start(cs, CP_COND_REG_EXEC_0_MODE(THREAD_MODE) |
+                                  (pipe ? CP_COND_REG_EXEC_0_BV : CP_COND_REG_EXEC_0_BR));
+               const uint64_t check = cmd->pil_context_bo->iova + 192 + 16 * (2 * phase + pipe);
+               const uint64_t data = cmd->pil_context_bo->iova + context_header + pipe * context_capacity * 16;
+               match_config(cs, pipe ? 0x747 : 0x744, uint32_t(data), check);
+               match_config(cs, 0x7d5, 0x4010, check + 4);
+               store_word(cs, check + 8, 1);
+               tu_cond_exec_end(cs);
+            }
+         }
+         if (cmd->pil_sdk_draws) {
+            // PIL's Vulkan decoder splits the draw mailbox into stage[31:27],
+            // draw operation[26:22] and command-local draw ordinal[21:0].
+            // Its metrics builder pairs Begin (3) with Draw (1).
+            const uint32_t stage = phase ? 1 : 3;
+            if (!end) {
+               // The profiling layer increments its recorded draw ID before
+               // associating a post-draw label. Zero precedes the first draw.
+               const uint32_t id = (stage << 27) | (cmd->pil_context_draw + 1);
+               scope_marker(&cmd->draw_cs, id | (3u << 22), 2);
+               // A830 samples the mailbox at draw completion. Set it before
+               // the draw so that the end values are paired with its baseline.
+               scope_mailbox(&cmd->draw_cs, id | (1u << 22), 2);
+            }
+         } else {
+            scope_marker(&cmd->draw_cs, 4 * cmd->pil_context_draw + 2 * phase + end, 1);
+         }
+         tu_cond_exec_end(&cmd->draw_cs);
+      }
+      if (end)
+         cmd->pil_context_draw++;
+   }
+   auto *slots = cmd->pil_draw_slots;
+   if (!slots || slots->failed)
+      return;
+   if (slots->ordinal == slots->count || !cmd->state.pass) {
+      slots->failed = true;
+      return;
+   }
+   const VkDeviceSize offset = slots->offset + VkDeviceSize(slots->ordinal) * 16 + (end ? 8 : 0);
+   const uint32_t tag = 2 * slots->ordinal + (end ? 2 : 1);
+   slots->failed = emit_phase_marker(cmd, tu_buffer_from_handle(slots->buffer), offset, tag) != VK_SUCCESS;
+   if (slots->cursor_iova && !slots->failed) {
+      save_draw_cursors(&cmd->draw_cs, slots->cursor_iova + VkDeviceSize(slots->ordinal) * 32 +
+                                         (end ? 16 : 0));
+      slots->failed = tu_cs_get_status(&cmd->draw_cs) != VK_SUCCESS;
+   }
+   if (end)
+      slots->ordinal++;
+}
+
+// PIL queries these before enabling a trace. The v33 layout describes packet
+// lengths in dwords. The layer appends two fields to the 48-byte revision.
+static uint32_t VKAPI_CALL
+scope_version(uint32_t *version)
+{
+   if (!version)
+      return invalid;
+   *version = 33;
+   return success;
+}
+
+static uint32_t VKAPI_CALL
+scope_info(uint32_t size, uint32_t *out)
+{
+   static constexpr uint32_t info[] = {48, 33, 2, 2, 2, 18, 10, 12, 2, 2, 2, 2};
+   if (!out || size < sizeof(info))
+      return invalid;
+   memcpy(out, info, sizeof(info));
+   return success;
+}
+
+// Keep the ABI wrappers together so tracing the public protocol never affects
+// the private diagnostics. Pointer values only correlate objects in this process.
+template<unsigned id, typename... Args>
+static void
+trace_pi(uint32_t rc, Args... args)
+{
+   static std::atomic<unsigned> count{0};
+   if (count.fetch_add(1, std::memory_order_relaxed) < 20)
+      mesa_logi("PIL PI %u rc=%d target=%p monitor=%p", id, (int)rc, args...);
+}
+template<unsigned id>
+static uint32_t VKAPI_CALL
+sdk_command(VkCommandBuffer cb, tu_scope_monitor *monitor)
+{
+   VK_FROM_HANDLE(tu_cmd_buffer, cmd, cb);
+   // CollectOneCmdMonitor re-arms an executable primary after reading. Its
+   // recorded begin/end packets are reusable; each submission already creates
+   // a new FIFO slot. Never append packets to a finished command buffer.
+   if (cmd && cmd->device->pil_scope && !recording(cmd)) {
+      auto *state = cmd->device->pil_scope;
+      std::lock_guard<std::mutex> guard(state->lock);
+      auto *binding = *find(state, monitor);
+      if (state->enabled && state->sdk && binding && binding->kind == scope_kind::command &&
+          binding->target == cmd && binding->recorded && binding->source) {
+         trace_pi<id>(success, cb, monitor);
+         return success;
+      }
+      trace_pi<id>(invalid, cb, monitor);
+      return invalid;
+   }
+   auto rc = id == 84 ? command_begin(cb, monitor) : command_end(cb, monitor);
+   trace_pi<id>(rc, cb, monitor);
+   return rc;
+}
+static uint32_t VKAPI_CALL
+sdk_queue_begin(VkQueue queue, tu_scope_monitor *monitor)
+{
+   uint32_t rc = queue_begin(queue, monitor);
+   trace_pi<86>(rc, queue, monitor);
+   return rc;
+}
+static uint32_t VKAPI_CALL
+sdk_queue_end(VkQueue queue, tu_scope_monitor *monitor, VkFence fence)
+{
+   uint32_t rc = queue_end(queue, monitor, fence);
+   trace_pi<87>(rc, queue, monitor);
+   return rc;
+}
+static uint32_t VKAPI_CALL
+sdk_read(tu_scope_monitor *monitor, size_t *size, void *data)
+{
+   uint32_t rc = tu_pil_get_v33(monitor, size, data);
+   static std::atomic<unsigned> count{0};
+   if (size && count.fetch_add(1, std::memory_order_relaxed) < 96)
+      mesa_logi("PIL PI 88 monitor=%p copying=%u bytes=%zu rc=%u", monitor, !!data, *size, rc);
+   return rc;
+}
+
+static void VKAPI_CALL
+sdk_set_power_control(VkQueue handle, uint32_t dcvs)
+{
+   VK_FROM_HANDLE(tu_queue, queue, handle);
+   if (!queue || queue->type != TU_QUEUE_GFX || dcvs > 1)
+      return;
+   auto *dev = queue->device;
+   if (!dev->pil_scope || !dev->instance->knl->pil_queue_power_vote)
+      return;
+   const bool fixed = !dcvs;
+   pthread_mutex_lock(&dev->submit_mutex);
+   if (queue->pil_power_vote != fixed) {
+      int rc = dev->instance->knl->pil_queue_power_vote(queue, fixed);
+      if (!rc)
+         queue->pil_power_vote = fixed;
+      else
+         mesa_logw("PIL queue power vote failed: %d", rc);
+   }
+   pthread_mutex_unlock(&dev->submit_mutex);
+}
+
+PFN_vkVoidFunction
+tu_pil_scope_function(uint32_t id, bool diagnostic)
+{
+   // The public ABI arms the writer automatically; diagnostic clients arm it explicitly.
+   switch (id) {
+   case 66: return diagnostic ? nullptr : (PFN_vkVoidFunction)sdk_set_power_control;
+   case 80: return diagnostic ? (PFN_vkVoidFunction)enable<false> : (PFN_vkVoidFunction)enable<true>;
+   case 81: return (PFN_vkVoidFunction)disable;
+   case 84: return diagnostic ? (PFN_vkVoidFunction)command_begin : (PFN_vkVoidFunction)sdk_command<84>;
+   case 85: return diagnostic ? (PFN_vkVoidFunction)command_end : (PFN_vkVoidFunction)sdk_command<85>;
+   case 86: return diagnostic ? (PFN_vkVoidFunction)queue_begin : (PFN_vkVoidFunction)sdk_queue_begin;
+   case 87: return diagnostic ? (PFN_vkVoidFunction)queue_end : (PFN_vkVoidFunction)sdk_queue_end;
+   case 88: return diagnostic ? tu_pil_resolve_readback(id) : (PFN_vkVoidFunction)sdk_read;
+   case 89: return (PFN_vkVoidFunction)scope_version;
+   case 91: return (PFN_vkVoidFunction)scope_info;
+   case 92: return diagnostic ? (PFN_vkVoidFunction)reserve_lopc_lanes<false> :
+                                (PFN_vkVoidFunction)reserve_lopc_lanes<true>;
+   default: return nullptr;
+   }
+}
+
+static PFN_vkVoidFunction VKAPI_CALL
+diagnostic_function(uint32_t id)
+{
+   return tu_pil_scope_function(id, true);
+}
+
+static VkResult
+bind_streams(VkCommandBuffer handle, tu_scope_monitor *monitor, VkBuffer buffer,
+             VkDeviceSize offset, VkDeviceSize size, const tu_lopc_layout *streams)
+{
+   VK_FROM_HANDLE(tu_cmd_buffer, cmd, handle);
+   VK_FROM_HANDLE(tu_buffer, src, buffer);
+   if (!recording(cmd) || !cmd->device->pil_scope || !streams || streams->lanes || streams->lane_count ||
+       !src || src->vk.base.device != &cmd->device->vk ||
+       !(src->vk.usage & VK_BUFFER_USAGE_TRANSFER_SRC_BIT) ||
+       (src->vk.create_flags & (VK_BUFFER_CREATE_SPARSE_BINDING_BIT | VK_BUFFER_CREATE_PROTECTED_BIT)) ||
+       !src->bo || !size || size > UINT32_MAX || ((offset | size) & 3) ||
+       offset > src->vk.size || size > src->vk.size - offset)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   // A recorded source is writable by each execution. Its Vulkan lifetime and
+   // synchronization rules exclude overlapping writers until per-execution
+   // hardware stream addresses are selected by the preamble.
+   if (cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
+       (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT))
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+   auto *state = cmd->device->pil_scope;
+   std::lock_guard<std::mutex> guard(state->lock);
+   auto *item = *find(state, monitor);
+   if (!state->enabled || !item || item->target != cmd || item->source || item->recorded)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   tu_lopc_layout layout = *streams;
+   layout.lanes = item->lanes;
+   layout.lane_count = state->count;
+   if (!tu_scope_lopc_layout_fits(&layout, size))
+      return VK_ERROR_INITIALIZATION_FAILED;
+   for (unsigned i = 0; i < layout.lane_count; ++i) {
+      if (state->stream_ids[i] == UINT32_MAX)
+         return VK_ERROR_FEATURE_NOT_PRESENT;
+      item->lanes[i] = {vertex_lanes[i].group, vertex_lanes[i].selector, state->stream_ids[i]};
+   }
+   item->layout = layout;
+   item->source = tu_bo_get_ref(src->bo);
+   item->source_iova = vk_buffer_address(&src->vk, offset);
+   item->size = size;
+   item->writable = (src->vk.usage & VK_BUFFER_USAGE_TRANSFER_DST_BIT) != 0;
+   return VK_SUCCESS;
+}
+
+static VkResult
+encode_writer(const scope_binding *item, uint64_t ring_iova, uint64_t context_iova,
+              tu_pil_writer_program *out)
+{
+   struct range { uint64_t start, end; };
+   range regions[5] = {{item->layout.metadata_offset, item->layout.metadata_offset + 96}};
+   tu_pil_writer_program program{};
+   for (unsigned i = 0; i < 2; i++) {
+      const auto &stream = item->layout.streams[i];
+      const uint64_t data = ring_iova + stream.payload_offset;
+      const uint64_t cursor = ring_iova + stream.status_offset + 8;
+      const uint64_t saved = context_iova + 4*i;
+      if (!stream.capacity_records || (data & 15) || (cursor & 3))
+         return VK_ERROR_INITIALIZATION_FAILED;
+      regions[1 + 2*i] = {stream.status_offset, stream.status_offset + 12};
+      regions[2 + 2*i] = {stream.payload_offset,
+                          stream.payload_offset + uint64_t(stream.capacity_records) * 16};
+      // The A830 base and inclusive last index are consecutive registers.
+      const uint32_t base = i ? __DBGC_CFG_GBIF_BV_PERF_CNTR_BASE<A8XX>({}).reg :
+                                __DBGC_CFG_GBIF_BR_PERF_CNTR_BASE<A8XX>({}).reg;
+      const uint32_t pointer = i ? DBGC_GBIF_BV_PERF_CNTR_WRITE_POINTER(A8XX).reg :
+                                   DBGC_GBIF_BR_PERF_CNTR_WRITE_POINTER(A8XX).reg;
+      auto &packets = program.stream[i];
+      const uint32_t scope1 = pm4_pkt7_hdr(CP_SCOPE_CNTL, 1);
+      const uint32_t scope3 = pm4_pkt7_hdr(CP_SCOPE_CNTL, 3);
+      const uint32_t control = DBGC_PERF_COUNTER_SCOPING_CMD_US(A8XX).reg;
+      const uint32_t control2 = DBGC_PERF_COUNTER_SCOPING_CMD_S(A8XX).reg;
+      packets = {{pm4_pkt4_hdr(base, 3), uint32_t(data), uint32_t(data >> 32),
+                  stream.capacity_records - 1, pm4_pkt4_hdr(pointer, 1), 0,
+                  pm4_pkt7_hdr(CP_WAIT_FOR_ME, 0)},
+                 {scope1, a830_sample},
+                 {scope1, a830_drain, scope3, a830_save_cursor, uint32_t(cursor), uint32_t(cursor >> 32)},
+                 {scope3, a830_marker, 0x70000, 1, scope1, a830_sample},
+                 {scope3, a830_marker, 0x70001, 1, scope1, a830_sample,
+                  scope1, a830_drain, scope3, a830_save_cursor, uint32_t(saved), uint32_t(saved >> 32),
+                  pm4_pkt4_hdr(control, 1), 1, pm4_pkt4_hdr(control2, 1), 1},
+                 {scope3, 9u << 28, uint32_t(saved), uint32_t(saved >> 32)}};
+   }
+   for (unsigned i = 0; i < ARRAY_SIZE(regions); i++) {
+      if (regions[i].end > item->size)
+         return VK_ERROR_INITIALIZATION_FAILED;
+      for (unsigned j = 0; j < i; j++)
+         if (regions[i].start < regions[j].end && regions[j].start < regions[i].end)
+            return VK_ERROR_INITIALIZATION_FAILED;
+   }
+   for (unsigned i = 0; i < 4; ++i) {
+      const auto &lane = item->lanes[i];
+      const bool bv = lane.group == 49;
+      const uint32_t slot = lane.stream_id - (bv ? 171u : 95u);
+      if (slot >= (bv ? 12u : 24u))
+         return VK_ERROR_FEATURE_NOT_PRESENT;
+      (bv ? program.bv_sp_slot_mask : program.sp_slot_mask) |= 1u << slot;
+   }
+   if (out)
+      *out = program;
+   return VK_SUCCESS;
+}
+
+static VkResult
+arm_writer(VkCommandBuffer handle, tu_scope_monitor *monitor)
+{
+   VK_FROM_HANDLE(tu_cmd_buffer, cmd, handle);
+   if (!recording(cmd) || !cmd->device->pil_scope)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   if (cmd->device->physical_device->dev_id.chip_id != 0x44050000)
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+   auto *state = cmd->device->pil_scope;
+   std::lock_guard<std::mutex> guard(state->lock);
+   auto *item = *find(state, monitor);
+   if (!state->enabled || !item || item->target != cmd || item->kind != scope_kind::command ||
+       item->writer_armed || !item->source || !item->writable || item->layout.stream_count != 2)
+      return VK_ERROR_INITIALIZATION_FAILED;
+
+   // Check the relative layout now. Actual GPU addresses are allocated at submit.
+   VkResult result = encode_writer(item, 0, 0, nullptr);
+   if (result == VK_SUCCESS)
+      item->writer_armed = true;
+   return result;
+}
+
+struct tu_pil_execution {
+   tu_queue *queue;
+   scope_binding *recording;
+   tu_scope_submission *slot;
+   tu_pil_execution *next;
+   tu_bo *source;
+   tu_bo *bo;
+   tu_cs cs;
+   tu_bo *clock;
+   bool sdk;
+   uint32_t submit_id;
+   uint32_t timestamp;
+   tu_pil_writer_program *writer;
+   size_t observation_offset;
+   bool scoped;
+};
+
+static VkResult
+execution_complete(void *object, VkBool32 wait)
+{
+   auto *execution = static_cast<tu_pil_execution *>(object);
+   VkResult rc = tu_queue_wait_fence(execution->queue, execution->timestamp, wait ? UINT64_MAX : 0);
+   return rc == VK_TIMEOUT && !wait ? VK_NOT_READY : rc;
+}
+
+static VkResult
+execution_prefix(void *object)
+{
+   auto *execution = static_cast<tu_pil_execution *>(object);
+   return write_submit_prefix(execution->queue->device, execution->bo, execution->clock,
+                              execution->submit_id);
+}
+
+static VkResult
+completed_writer(void *object, tu_pil_writer_program *out)
+{
+   auto *execution = static_cast<tu_pil_execution *>(object);
+   if (execution->scoped) {
+      const auto *words = (const uint32_t *)execution->bo->map;
+      *out = {};
+      for (unsigned pipe = 0; pipe < 2; pipe++) {
+         out->cursor[pipe] = words[(96 + 16 * pipe + 8) / 4];
+         if (words[(saved_offset + 32) / 4 + pipe] == 1)
+            out->observed_pipes |= 1u << pipe;
+      }
+      for (unsigned pipe = 0; pipe < 2; pipe++) {
+         const auto *c = words + (128 + pipe * 32) / 4;
+         const auto *raw = words + (context_header + pipe * context_capacity * 16) / 4;
+         mesa_logi("PIL payload ts=%u pipe=%u firstRecordChanged=%u", execution->timestamp, pipe,
+                   raw[0] != 0xf1aa00c5);
+         mesa_logi("PIL setup ts=%u pipe=%u baseLo/baseHi/mask/start/mode=%u/%u/%u/%u/%u",
+                   execution->timestamp, pipe, c[0], c[1], c[2], c[3], c[4]);
+      }
+      for (unsigned j = 0; j < 4; j++) {
+         const uint32_t *d = words + (192 + 16 * j) / 4;
+         if (d[2] == 1)
+            mesa_logi("PIL draw setup ts=%u phase=%u pipe=%u baseLo/start=%u/%u",
+                      execution->timestamp, j / 2, j % 2, d[0], d[1]);
+      }
+      const auto *m = words + (saved_offset + 16) / 4;
+      mesa_logi("PIL context ts=%u final=%u,%u observed=%x back/away BR=%u/%u BV=%u/%u",
+                execution->timestamp, out->cursor[0], out->cursor[1], out->observed_pipes,
+                m[0], m[1], m[2], m[3]);
+      return VK_SUCCESS;
+   }
+   if (!execution->writer)
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+   *out = *execution->writer;
+   const auto *words = (const uint32_t *)((const uint8_t *)execution->bo->map + execution->observation_offset);
+   for (unsigned pipe = 0; pipe < 2; pipe++) {
+      out->cursor[pipe] = words[pipe];
+      if (words[2 + pipe] == 1)
+         out->observed_pipes |= 1u << pipe;
+   }
+   return VK_SUCCESS;
+}
+
+static void
+free_execution(void *object)
+{
+   auto *execution = static_cast<tu_pil_execution *>(object);
+   tu_cs_finish(&execution->cs);
+   tu_bo_finish(execution->queue->device, execution->source);
+   if (execution->bo)
+      tu_bo_finish(execution->queue->device, execution->bo);
+   if (execution->clock)
+      tu_bo_finish(execution->queue->device, execution->clock);
+   delete execution->writer;
+   delete execution;
+}
+
+VkResult
+tu_pil_prepare_execution(tu_queue *queue, tu_cmd_buffer *cmd,
+                         tu_pil_execution **executions, tu_cs **postamble)
+{
+   *postamble = nullptr;
+   auto *dev = queue->device;
+   auto *state = dev->pil_scope;
+   std::lock_guard<std::mutex> guard(state->lock);
+   scope_binding *item = state->bindings;
+   while (item && !(item->recorded && item->target == cmd))
+      item = item->next;
+   if (!item)
+      return VK_SUCCESS;
+
+   auto *execution = new (std::nothrow) tu_pil_execution{};
+   if (!execution)
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   execution->queue = queue;
+   execution->recording = item;
+   execution->scoped = cmd->pil_context_bo != nullptr;
+   execution->source = tu_bo_get_ref(item->source);
+   execution->sdk = state->sdk;
+   if (execution->sdk) {
+      execution->submit_id = dev->submit_count;
+      execution->clock = queue->pil_clock_bo ? tu_bo_get_ref(queue->pil_clock_bo) :
+                                              make_submit_clock(dev, &cmd->vk.base);
+      queue->pil_clock_bo = execution->clock;
+   }
+   tu_cs_init(&execution->cs, dev, TU_CS_MODE_GROW, 16, "PIL execution postamble");
+   // Retained v33 copy, fresh producer atlas, then context-save and observation words.
+   const uint64_t ring_offset = align64(item->size, 64);
+   const uint64_t context_offset = ring_offset * 2;
+   const uint64_t allocation = item->writer_armed ? context_offset + 64 : item->size;
+   VkResult rc = tu_bo_init_new(dev, &cmd->vk.base, &execution->bo, allocation,
+                                TU_BO_ALLOC_INTERNAL_RESOURCE, "PIL completed streams");
+   if (rc == VK_SUCCESS)
+      rc = tu_bo_map(dev, execution->bo, nullptr);
+   if (rc == VK_SUCCESS && item->writer_armed) {
+      execution->writer = new (std::nothrow) tu_pil_writer_program{};
+      if (!execution->writer) {
+         rc = VK_ERROR_OUT_OF_HOST_MEMORY;
+      } else {
+         execution->observation_offset = context_offset + 16;
+         memset((uint8_t *)execution->bo->map + context_offset, 0, 64);
+         rc = encode_writer(item, execution->bo->iova + ring_offset,
+                            execution->bo->iova + context_offset, execution->writer);
+      }
+   }
+   if (rc == VK_SUCCESS) {
+      auto *cs = &execution->cs;
+      tu_cs_begin(cs);
+      rc = tu_cs_reserve_space(cs, item->writer_armed ? 31 : 9);
+      if (rc == VK_SUCCESS) {
+         tu_cs_emit_wfi(cs);
+         tu_cs_emit_pkt7(cs, CP_WAIT_MEM_WRITES, 0);
+         tu_cs_emit_pkt7(cs, CP_MEMCPY, 5);
+         tu_cs_emit(cs, item->size / 4);
+         tu_cs_emit_qw(cs, item->source_iova);
+         tu_cs_emit_qw(cs, execution->bo->iova);
+         if (item->writer_armed) {
+            const uint64_t obs = execution->bo->iova + execution->observation_offset;
+            const uint32_t pipe_bits[] = {CP_COND_REG_EXEC_0_BR, CP_COND_REG_EXEC_0_BV};
+            for (unsigned pipe = 0; pipe < ARRAY_SIZE(pipe_bits); pipe++) {
+               tu_cond_exec_start(cs, CP_COND_REG_EXEC_0_MODE(THREAD_MODE) | pipe_bits[pipe]);
+               tu_cs_emit_pkt7(cs, CP_SCOPE_CNTL, 3);
+               tu_cs_emit(cs, a830_save_cursor);
+               tu_cs_emit_qw(cs, obs + pipe*4);
+               tu_cs_emit_pkt7(cs, CP_MEM_WRITE, 3);
+               tu_cs_emit_qw(cs, obs + 8 + pipe*4);
+               tu_cs_emit(cs, 1);
+               tu_cond_exec_end(cs);
+            }
+         }
+         tu_cs_emit_pkt7(cs, CP_WAIT_MEM_WRITES, 0);
+         tu_cs_end(cs);
+         rc = tu_cs_get_status(cs);
+      }
+   }
+   if (rc == VK_SUCCESS) {
+      const tu_scope_native native = {execution, execution_complete, free_execution, completed_writer,
+                                      execution->sdk ? execution_prefix : nullptr};
+      tu_lopc_layout layout = item->layout;
+      if (execution->sdk && cmd->pil_frame_delimiter) {
+         layout.append_marker = VK_TRUE;
+         mesa_logi_once("PIL packed application frame delimiter into its submitted monitor");
+      }
+      execution->slot = tu_scope_prepare_native(item->monitor, execution->bo->map,
+                                                 item->size, &native, &layout);
+      if (!execution->slot)
+         rc = VK_ERROR_OUT_OF_HOST_MEMORY;
+   }
+   if (rc != VK_SUCCESS) {
+      free_execution(execution);
+      return rc;
+   }
+   item->preparing++;
+   execution->next = *executions;
+   *executions = execution;
+   *postamble = &execution->cs;
+   return VK_SUCCESS;
+}
+
+void
+tu_pil_finish_executions(tu_pil_execution *executions, bool submitted)
+{
+   tu_pil_execution *ordered = nullptr;
+   while (executions) {
+      auto *next = executions->next;
+      executions->next = ordered;
+      ordered = executions;
+      executions = next;
+   }
+   while (ordered) {
+      auto *execution = ordered;
+      ordered = ordered->next;
+      auto *item = execution->recording;
+      auto *dev = execution->queue->device;
+      std::lock_guard<std::mutex> guard(dev->pil_scope->lock);
+      item->preparing--;
+      if (submitted) {
+         execution->timestamp = execution->queue->fence;
+         if (execution->scoped) {
+            item->last_queue = execution->queue;
+            item->last_timestamp = execution->timestamp;
+         }
+         tu_scope_commit(item->monitor, execution->slot);
+      } else {
+         tu_scope_cancel(item->monitor, execution->slot);
+      }
+      if (!item->target && !item->preparing)
+         erase(dev, find(dev->pil_scope, item->monitor));
+   }
+}
+
+const tu_pil_scope_diagnostic *VKAPI_CALL
+tu_pil_get_diagnostic(VkDevice device, uint32_t version)
+{
+   VK_FROM_HANDLE(tu_device, dev, device);
+   static const tu_pil_scope_diagnostic api = {diagnostic_function, phase_marker, poll_queue, arm_draw_slots,
+                                                counter_layout, bind_streams, arm_cursors, arm_writer, tu_scope_read_writer, arm_context};
+   return dev && dev->pil_scope && version >= 1 && version <= 6 ? &api : nullptr;
+}

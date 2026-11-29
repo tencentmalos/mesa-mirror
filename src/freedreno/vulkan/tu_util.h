@@ -92,6 +92,8 @@ enum tu_debug_flags : uint64_t
    TU_DEBUG_CS_ALIGN_64K             = BITFIELD64_BIT(53),
    TU_DEBUG_LRZ_NO_REUSE             = BITFIELD64_BIT(54),
    TU_DEBUG_RO_ALIGN_64K             = BITFIELD64_BIT(55),
+   TU_DEBUG_PIL_PROBE                = BITFIELD64_BIT(56),
+   TU_DEBUG_PIL_READBACK             = BITFIELD64_BIT(57),
 };
 
 struct tu_env {

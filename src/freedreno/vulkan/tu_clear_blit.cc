@@ -19,6 +19,7 @@
 #include "ir3/ir3_nir.h"
 #include "tu_buffer.h"
 #include "tu_cmd_buffer.h"
+#include "tu_pil_scope.h"
 #include "tu_cs.h"
 #include "tu_descriptor_set.h"
 #include "tu_formats.h"
@@ -3609,6 +3610,7 @@ tu_CmdCopyImage2(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(tu_image, src_image, pCopyImageInfo->srcImage);
    VK_FROM_HANDLE(tu_image, dst_image, pCopyImageInfo->dstImage);
 
+   tu_pil_stage_boundary(cmd, &cmd->cs, TU_PIL_STAGE_BLIT, false);
    trace_start_copy_image(&cmd->trace, &cmd->cs, cmd, src_image->vk.format,
                           dst_image->vk.format);
 
@@ -3632,6 +3634,7 @@ tu_CmdCopyImage2(VkCommandBuffer commandBuffer,
       tu_disable_lrz<CHIP>(cmd, &cmd->cs, dst_image);
    }
 
+   tu_pil_stage_boundary(cmd, &cmd->cs, TU_PIL_STAGE_BLIT, true);
    trace_end_copy_image(&cmd->trace, &cmd->cs);
 }
 TU_GENX(tu_CmdCopyImage2);
@@ -3882,6 +3885,7 @@ tu_CmdCopyBuffer2(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(tu_buffer, src_buffer, pCopyBufferInfo->srcBuffer);
    VK_FROM_HANDLE(tu_buffer, dst_buffer, pCopyBufferInfo->dstBuffer);
 
+   tu_pil_stage_boundary(cmd, &cmd->cs, TU_PIL_STAGE_BLIT, false);
    trace_start_copy_buffer(&cmd->trace, &cmd->cs, cmd);
 
    /* Choose the largest common block size for all copy regions
@@ -3917,6 +3921,7 @@ tu_CmdCopyBuffer2(VkCommandBuffer commandBuffer,
 
    after_buffer_unaligned_buffer_store<CHIP>(cmd, unaligned_store);
 
+   tu_pil_stage_boundary(cmd, &cmd->cs, TU_PIL_STAGE_BLIT, true);
    trace_end_copy_buffer(&cmd->trace, &cmd->cs, total_size, unaligned_store);
 }
 TU_GENX(tu_CmdCopyBuffer2);
@@ -4031,7 +4036,10 @@ tu_CmdFillBuffer(VkCommandBuffer commandBuffer,
 
    VkDeviceAddress dst_va = vk_buffer_address(&buffer->vk, dstOffset);
 
+   VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+   tu_pil_stage_boundary(cmd, &cmd->cs, TU_PIL_STAGE_BLIT, false);
    tu_cmd_fill_buffer<CHIP>(commandBuffer, dst_va, fillSize, data);
+   tu_pil_stage_boundary(cmd, &cmd->cs, TU_PIL_STAGE_BLIT, true);
 }
 TU_GENX(tu_CmdFillBuffer);
 
@@ -4446,6 +4454,7 @@ tu_CmdClearColorImage(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(tu_image, image, image_h);
 
    trace_start_clear_color_image(&cmd->trace, &cmd->cs, cmd, image->vk.format);
+   cmd->pil_count_non_draw();
 
    bool use_generic_clear = use_generic_clear_for_image_clear(cmd, image);
    if (use_generic_clear) {
@@ -4489,6 +4498,7 @@ tu_CmdClearDepthStencilImage(VkCommandBuffer commandBuffer,
 
    trace_start_clear_depth_stencil_image(&cmd->trace, &cmd->cs, cmd,
                                          image->vk.format);
+   cmd->pil_count_non_draw();
 
    bool use_generic_clear = use_generic_clear_for_image_clear(cmd, image);
    if (use_generic_clear) {
@@ -5257,6 +5267,7 @@ tu_CmdClearAttachments(VkCommandBuffer commandBuffer,
                        const VkClearRect *pRects)
 {
    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+   cmd->pil_count_non_draw();
 
    for (uint32_t j = 0; j < attachmentCount; j++) {
       if ((pAttachments[j].aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) == 0)
@@ -5892,6 +5903,8 @@ tu_load_gmem_attachment(struct tu_cmd_buffer *cmd,
    bool cond_exec = cond_exec_allowed && attachment->cond_load_allowed;
    if (cond_exec)
       tu_begin_load_store_cond_exec(cmd, cs, true);
+   const unsigned load_stage = vk_format_is_depth_or_stencil(attachment->format) ? 12 : 2;
+   tu_pil_stage_boundary(cmd, cs, load_stage, false);
 
    if (TU_DEBUG(3D_LOAD) ||
        cmd->state.pass->has_fdm ||
@@ -5916,6 +5929,7 @@ tu_load_gmem_attachment(struct tu_cmd_buffer *cmd,
                             BLIT_EVENT_LOAD, per_layer_render_area, true, true);
    }
 
+   tu_pil_stage_boundary(cmd, cs, load_stage, true);
    if (cond_exec)
       tu_end_load_store_cond_exec(cmd, cs, true);
 
@@ -6323,6 +6337,9 @@ tu_store_gmem_attachment(struct tu_cmd_buffer *cmd,
 
    if (!dst->store && !dst->store_stencil)
       return;
+
+   if (cmd->pil_stages && cs == &cmd->tile_store_cs)
+      cmd->pil_tile_store = true;
 
    bool unaligned = tu_attachment_store_unaligned(cmd, a);
    bool mismatched_mutability =

@@ -74,6 +74,8 @@ static const struct debug_control tu_debug_options[] = {
    { "csalign64k", TU_DEBUG_CS_ALIGN_64K },
    { "lrznoreuse", TU_DEBUG_LRZ_NO_REUSE },
    { "roalign64k", TU_DEBUG_RO_ALIGN_64K },
+   { "pil_probe", TU_DEBUG_PIL_PROBE },
+   { "pil_readback", TU_DEBUG_PIL_READBACK },
    { NULL, 0 }
 };
 

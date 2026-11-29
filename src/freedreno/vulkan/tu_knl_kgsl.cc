@@ -15,6 +15,7 @@
 #include "ion/ion.h"
 #include "ion/ion_4.19.h"
 #include "msm_kgsl.h"
+#include "common/fd6_hw.h"
 
 #include "util/libsync.h"
 #include "util/os_file.h"
@@ -1991,7 +1992,19 @@ kgsl_queue_submit(struct tu_queue *queue, void *_submit,
          .context_id = queue->msm_queue_id,
       };
 
-      if (profiling_buffer) {
+      if (queue->pil_power_vote)
+         req.flags |= KGSL_CMDBATCH_PWR_CONSTRAINT;
+
+      /* KGSL accepts one profiling object. Preserve an existing u_trace
+       * request; PIL will then explicitly reject a missing timing sample. */
+      if (!profiling_buffer && queue->pil_clock_bo) {
+         tu_bo *clock = queue->pil_clock_bo;
+         profile_obj = {
+            .gpuaddr = clock->iova, .size = sizeof(kgsl_cmdbatch_profiling_buffer),
+            .flags = KGSL_OBJLIST_MEMOBJ | KGSL_OBJLIST_PROFILE, .id = clock->gem_handle,
+         };
+      }
+      if (profiling_buffer || queue->pil_clock_bo) {
          req.flags |= KGSL_CMDBATCH_PROFILING;
          req.objlist = (uintptr_t) &profile_obj;
          req.objsize = sizeof(profile_obj);
@@ -2119,10 +2132,134 @@ fail_submit:
    return result;
 }
 
+/* Test the public KGSL counter UAPI on this VkDevice's actual file
+ * descriptor. READ is device-wide: even a successful read cannot be
+ * attributed to a command buffer or used as a draw result.
+ */
+template <size_t N>
+static void
+kgsl_probe_pil_counters(int fd, const char *name,
+                        struct kgsl_perfcounter_read_group (&items)[N])
+{
+   size_t acquired = 0;
+   for (const auto &item : items) {
+      struct kgsl_perfcounter_query query = { .groupid = item.groupid };
+      struct kgsl_perfcounter_get get = { .groupid = item.groupid,
+                                          .countable = item.countable };
+      if (safe_ioctl(fd, IOCTL_KGSL_PERFCOUNTER_QUERY, &query) < 0) {
+         mesa_logi("Turnip PIL probe %s: group=%u QUERY errno=%d",
+                   name, item.groupid, errno);
+         break;
+      }
+      if (!query.max_counters) {
+         mesa_logi("Turnip PIL probe %s: group=%u has no slots", name, item.groupid);
+         break;
+      }
+      if (safe_ioctl(fd, IOCTL_KGSL_PERFCOUNTER_GET, &get) < 0) {
+         mesa_logi("Turnip PIL probe %s: group=%u id=%u GET errno=%d",
+                   name, item.groupid, item.countable, errno);
+         break;
+      }
+      ++acquired;
+      mesa_logi("Turnip PIL probe %s: group=%u id=%u slots=%u GET=ok",
+                name, item.groupid, item.countable, query.max_counters);
+   }
+
+   if (acquired == N) {
+      struct kgsl_perfcounter_read read = { .reads = items, .count = N };
+      const int err = safe_ioctl(fd, IOCTL_KGSL_PERFCOUNTER_READ, &read) < 0 ? errno : 0;
+      mesa_logi("Turnip PIL probe %s: count=%zu device-wide READ_errno=%d", name, N, err);
+   }
+   while (acquired > 0) {
+      const auto &item = items[--acquired];
+      struct kgsl_perfcounter_put put = { .groupid = item.groupid, .countable = item.countable };
+      const int err = safe_ioctl(fd, IOCTL_KGSL_PERFCOUNTER_PUT, &put) < 0 ? errno : 0;
+      mesa_logi("Turnip PIL probe %s: group=%u id=%u PUT_errno=%d",
+                name, item.groupid, item.countable, err);
+   }
+}
+
+/* Restrict the PIL clock vote to work submitted on the requesting context. */
+static int
+kgsl_pil_queue_power_vote(struct tu_queue *queue, bool fixed)
+{
+   kgsl_device_constraint_pwrlevel level = {.level = KGSL_CONSTRAINT_PWR_MAX};
+   kgsl_device_constraint constraint = {
+      .type = fixed ? KGSL_CONSTRAINT_PWRLEVEL : KGSL_CONSTRAINT_NONE,
+      .context_id = queue->msm_queue_id,
+      .data = fixed ? &level : nullptr,
+      .size = fixed ? sizeof(level) : 0,
+   };
+   kgsl_device_getproperty prop = {
+      .type = KGSL_PROP_PWR_CONSTRAINT, .value = &constraint, .sizebytes = sizeof(constraint),
+   };
+   if (safe_ioctl(queue->device->fd, IOCTL_KGSL_SETPROPERTY, &prop) < 0)
+      return -errno;
+   return 0;
+}
+
+static int
+kgsl_pil_counter_lease(struct tu_device *dev, uint32_t group, uint32_t counter, uint32_t *stream_id)
+{
+   const bool vertex = (group == KGSL_PERFCOUNTER_GROUP_SP || group == KGSL_PERFCOUNTER_GROUP_BV_SP) &&
+                       (counter == A8XX_PERF_SP_VS_STAGE_EFU_INSTRUCTIONS ||
+                        counter == A8XX_PERF_SP_VS_STAGE_FULL_ALU_INSTRUCTIONS);
+   const bool cp = group == KGSL_PERFCOUNTER_GROUP_CP && counter == 1;
+   const bool clock = group == KGSL_PERFCOUNTER_GROUP_ALWAYSON && counter == 0;
+   if (!vertex && !cp && !clock)
+      return -EINVAL;
+   if (stream_id) {
+      kgsl_perfcounter_get get = {.groupid = group, .countable = counter};
+      if (safe_ioctl(dev->fd, IOCTL_KGSL_PERFCOUNTER_GET, &get) < 0)
+         return -errno;
+      *stream_id = UINT32_MAX;
+      if (dev->physical_device->dev_id.chip_id == 0x44050000) {
+         // A830 v33 descriptor mapping. Use the slot selected by the kernel.
+         // These are identifiers in a LOPC stream, independent of request order.
+         if (cp || clock) {
+            // A830 table for the running hardware. The clock is in dedicated
+            // timestamp packets; its descriptor is zero outside mapped ranges.
+            if (cp && get.offset >= REG_A8XX_RBBM_PERFCTR_CP(0) &&
+                get.offset <= REG_A8XX_RBBM_PERFCTR_CP(13) &&
+                !((get.offset - REG_A8XX_RBBM_PERFCTR_CP(0)) & 1))
+               *stream_id = (get.offset - REG_A8XX_RBBM_PERFCTR_CP(0)) / 2;
+            if (clock && (get.offset == 974 || get.offset == 2279))
+               *stream_id = get.offset == 974 ? 155u : 0u;
+            mesa_logi("PIL auxiliary counter group %u selector %u offset %u stream %u",
+                           group, counter, get.offset, *stream_id);
+            return 0;
+         }
+         const bool sp = group == KGSL_PERFCOUNTER_GROUP_SP;
+         const unsigned first = sp ? REG_A8XX_RBBM_PERFCTR_SP(0) : REG_A8XX_RBBM_PERFCTR2_SP(0);
+         const unsigned last = sp ? REG_A8XX_RBBM_PERFCTR_SP(23) : REG_A8XX_RBBM_PERFCTR2_SP(11);
+         if (get.offset >= first && get.offset <= last && (get.offset - first) % 2 == 0)
+            *stream_id = (sp ? 95u : 171u) + (get.offset - first) / 2;
+      }
+      return 0;
+   }
+   kgsl_perfcounter_put put = {.groupid = group, .countable = counter};
+   return safe_ioctl(dev->fd, IOCTL_KGSL_PERFCOUNTER_PUT, &put) < 0 ? -errno : 0;
+}
+
 static VkResult
 kgsl_device_init(struct tu_device *dev)
 {
    dev->fd = dev->physical_device->local_fd;
+
+   if (TU_DEBUG_START(PIL_PROBE) && dev->physical_device->info->chip == A8XX) {
+      /* Counter selection used by the reconstructed A8xx PIL metric catalog. */
+      struct kgsl_perfcounter_read_group vertex[] = {
+         { KGSL_PERFCOUNTER_GROUP_SP, A8XX_PERF_SP_VS_STAGE_EFU_INSTRUCTIONS },
+         { KGSL_PERFCOUNTER_GROUP_BV_SP, A8XX_PERF_SP_VS_STAGE_EFU_INSTRUCTIONS },
+         { KGSL_PERFCOUNTER_GROUP_SP, A8XX_PERF_SP_VS_STAGE_FULL_ALU_INSTRUCTIONS },
+         { KGSL_PERFCOUNTER_GROUP_BV_SP, A8XX_PERF_SP_VS_STAGE_FULL_ALU_INSTRUCTIONS },
+      };
+      struct kgsl_perfcounter_read_group cp[] = {
+         { KGSL_PERFCOUNTER_GROUP_CP, A8XX_PERF_CP_BUSY_CYCLES },
+      };
+      kgsl_probe_pil_counters(dev->fd, "vertex", vertex);
+      kgsl_probe_pil_counters(dev->fd, "cp_control", cp);
+   }
 
    if (TU_DEBUG_START(CS_RECYCLE)) {
       struct kgsl_cs_cache *cache =
@@ -2227,6 +2364,8 @@ static const struct tu_knl kgsl_knl_funcs = {
 
       .device_init = kgsl_device_init,
       .device_finish = kgsl_device_finish,
+      .pil_queue_power_vote = kgsl_pil_queue_power_vote,
+      .pil_counter_lease = kgsl_pil_counter_lease,
       .device_get_gpu_timestamp = kgsl_device_get_gpu_timestamp,
       .device_get_suspend_count = kgsl_device_get_suspend_count,
       .device_check_status = kgsl_device_check_status,

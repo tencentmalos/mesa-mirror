@@ -732,6 +732,25 @@ struct tu_cmd_buffer
 
    struct tu_device *device;
 
+   struct tu_pil_draw_slots *pil_draw_slots;
+   struct tu_bo *pil_context_bo;
+   bool pil_latency_ambles;
+   bool pil_context_active;
+   bool pil_sdk_draws;
+   bool pil_stages;
+   bool pil_tile_store;
+   uint64_t pil_dynamic_surface;
+   bool pil_queue_marker;
+   bool pil_frame_delimiter;
+   uint32_t *pil_queue_submit_id;
+   struct tu_bo *pil_queue_clock; /* owned by the enclosing queue monitor */
+   uint32_t pil_context_draw;
+   // The QCOM layer numbers draws, dispatches and explicit clears together.
+   void pil_count_non_draw()
+   {
+      if (pil_context_active && pil_sdk_draws)
+         pil_context_draw++;
+   }
    bool deferred_recording;
    bool deferred_replaying;
    void *fdm_snapshots_ctx;
