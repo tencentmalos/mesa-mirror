@@ -63,6 +63,8 @@ struct scope_binding {
    bool unrouted;
    /* Lane generation the recording was set up for, see tu_pil_state. */
    uint32_t generation;
+   /* Draws and dispatches sampled in the recording, set at its end. */
+   uint32_t rows;
    tu_lopc_layout layout;
    bool recorded, ending, writable, writer_armed;
    unsigned preparing;
@@ -185,6 +187,8 @@ struct tu_pil_state {
    uint32_t refusal = TU_PIL_LANES_ACCEPTED, refused_group = 0, refused_selector = 0;
    /* SP counters are sampled both in SP_VS and SP_PS: drop every execution. */
    bool mixed_sample_points = false;
+   /* Largest BR records per sample seen in a result of the current lane set. */
+   std::atomic<uint32_t> measured_records_per_sample{0};
    scope_binding *bindings = nullptr;
    tu_pil_lane_status status = {1};
 };
@@ -450,6 +454,7 @@ enable_lanes_locked(tu_device *dev, uint32_t mode, uint32_t count, const uint32_
    state->refusal = status.reason;
    state->refused_group = status.group;
    state->refused_selector = status.selector;
+   state->measured_records_per_sample = 0;
    memcpy(state->groups, groups, count * sizeof(groups[0]));
    memcpy(state->selectors, ids, count * sizeof(ids[0]));
    state->count = count;
@@ -1520,6 +1525,7 @@ command_end(VkCommandBuffer command, tu_scope_monitor *monitor)
       TU_CALLX(cmd->device, tu_emit_cache_flush)(cmd);
       cmd->pil_draw_slots = nullptr;
       (*link)->recorded = true;
+      (*link)->rows = cmd->pil_ring_full ? 0 : cmd->pil_context_draw;
       if (cmd->pil_ring_full) {
          mesa_logw("PIL: command buffer with %u draws and dispatches stopped sampling after %u to stay "
                    "within its record ring; its results are dropped",
@@ -2309,6 +2315,7 @@ struct tu_pil_execution {
    size_t saved;
    tu_lopc_layout layout;
    bool unrouted, unsampled_bv;
+   uint32_t rows;
    tu_scope_submission *slot;
    tu_pil_execution *next;
    tu_bo *source;
@@ -2349,6 +2356,30 @@ execution_prefix(void *object)
       mesa_logw("PIL: dropping submission %u, its BV pipe ran with unsampled BV counters",
                 execution->submit_id);
       drop = true;
+   }
+   /* The BR cursor counts the records the scope wrote. Compare it with the
+    * estimate the ring was sized from, and drop a result whose records do not
+    * fit: the earliest ones were overwritten or written past the ring. */
+   if (execution->scoped && !drop && execution->rows) {
+      const auto &stream = execution->layout.streams[pipe_br];
+      const uint32_t cursor = words[(stream.status_offset + 8) / 4];
+      const uint32_t samples = 2 * execution->rows;
+      const uint32_t per_sample = cursor / samples;
+      auto *state = execution->queue->device->pil_scope;
+      uint32_t seen = state->measured_records_per_sample.load(std::memory_order_relaxed);
+      while (per_sample > seen &&
+             !state->measured_records_per_sample.compare_exchange_weak(seen, per_sample,
+                                                                     std::memory_order_relaxed)) {
+      }
+      if (per_sample > seen) {
+         mesa_logi("PIL: %u draws and dispatches wrote %u BR records, %u per sample; the ring holds %u",
+                   execution->rows, cursor, per_sample, stream.capacity_records);
+      }
+      if (cursor > stream.capacity_records) {
+         mesa_logw("PIL: dropping submission %u, %u BR records exceed its ring of %u",
+                   execution->submit_id, cursor, stream.capacity_records);
+         drop = true;
+      }
    }
    if (drop) {
       for (unsigned pipe = 0; pipe < 2; pipe++)
@@ -2443,6 +2474,7 @@ tu_pil_prepare_execution(tu_queue *queue, tu_cmd_buffer *cmd,
    execution->layout.lanes = nullptr; /* the binding's; the slot keeps its own copy */
    execution->unrouted = item->unrouted;
    execution->unsampled_bv = item->unsampled_bv;
+   execution->rows = item->rows;
    execution->scoped = cmd->pil_context_bo != nullptr;
    execution->source = tu_bo_get_ref(item->source);
    execution->sdk = state->sdk;
