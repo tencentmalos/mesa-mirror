@@ -2132,53 +2132,6 @@ fail_submit:
    return result;
 }
 
-/* Test the public KGSL counter UAPI on this VkDevice's actual file
- * descriptor. READ is device-wide: even a successful read cannot be
- * attributed to a command buffer or used as a draw result.
- */
-template <size_t N>
-static void
-kgsl_probe_pil_counters(int fd, const char *name,
-                        struct kgsl_perfcounter_read_group (&items)[N])
-{
-   size_t acquired = 0;
-   for (const auto &item : items) {
-      struct kgsl_perfcounter_query query = { .groupid = item.groupid };
-      struct kgsl_perfcounter_get get = { .groupid = item.groupid,
-                                          .countable = item.countable };
-      if (safe_ioctl(fd, IOCTL_KGSL_PERFCOUNTER_QUERY, &query) < 0) {
-         mesa_logi("Turnip PIL probe %s: group=%u QUERY errno=%d",
-                   name, item.groupid, errno);
-         break;
-      }
-      if (!query.max_counters) {
-         mesa_logi("Turnip PIL probe %s: group=%u has no slots", name, item.groupid);
-         break;
-      }
-      if (safe_ioctl(fd, IOCTL_KGSL_PERFCOUNTER_GET, &get) < 0) {
-         mesa_logi("Turnip PIL probe %s: group=%u id=%u GET errno=%d",
-                   name, item.groupid, item.countable, errno);
-         break;
-      }
-      ++acquired;
-      mesa_logi("Turnip PIL probe %s: group=%u id=%u slots=%u GET=ok",
-                name, item.groupid, item.countable, query.max_counters);
-   }
-
-   if (acquired == N) {
-      struct kgsl_perfcounter_read read = { .reads = items, .count = N };
-      const int err = safe_ioctl(fd, IOCTL_KGSL_PERFCOUNTER_READ, &read) < 0 ? errno : 0;
-      mesa_logi("Turnip PIL probe %s: count=%zu device-wide READ_errno=%d", name, N, err);
-   }
-   while (acquired > 0) {
-      const auto &item = items[--acquired];
-      struct kgsl_perfcounter_put put = { .groupid = item.groupid, .countable = item.countable };
-      const int err = safe_ioctl(fd, IOCTL_KGSL_PERFCOUNTER_PUT, &put) < 0 ? errno : 0;
-      mesa_logi("Turnip PIL probe %s: group=%u id=%u PUT_errno=%d",
-                name, item.groupid, item.countable, err);
-   }
-}
-
 /* Restrict the PIL clock vote to work submitted on the requesting context. */
 static int
 kgsl_pil_queue_power_vote(struct tu_queue *queue, bool fixed)
@@ -2219,21 +2172,6 @@ static VkResult
 kgsl_device_init(struct tu_device *dev)
 {
    dev->fd = dev->physical_device->local_fd;
-
-   if (TU_DEBUG_START(PIL_PROBE) && dev->physical_device->info->chip == A8XX) {
-      /* Counter selection used by the reconstructed A8xx PIL metric catalog. */
-      struct kgsl_perfcounter_read_group vertex[] = {
-         { KGSL_PERFCOUNTER_GROUP_SP, A8XX_PERF_SP_VS_STAGE_EFU_INSTRUCTIONS },
-         { KGSL_PERFCOUNTER_GROUP_BV_SP, A8XX_PERF_SP_VS_STAGE_EFU_INSTRUCTIONS },
-         { KGSL_PERFCOUNTER_GROUP_SP, A8XX_PERF_SP_VS_STAGE_FULL_ALU_INSTRUCTIONS },
-         { KGSL_PERFCOUNTER_GROUP_BV_SP, A8XX_PERF_SP_VS_STAGE_FULL_ALU_INSTRUCTIONS },
-      };
-      struct kgsl_perfcounter_read_group cp[] = {
-         { KGSL_PERFCOUNTER_GROUP_CP, A8XX_PERF_CP_BUSY_CYCLES },
-      };
-      kgsl_probe_pil_counters(dev->fd, "vertex", vertex);
-      kgsl_probe_pil_counters(dev->fd, "cp_control", cp);
-   }
 
    if (TU_DEBUG_START(CS_RECYCLE)) {
       struct kgsl_cs_cache *cache =
