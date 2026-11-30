@@ -752,6 +752,9 @@ struct tu_cmd_buffer
     * pass repeats its draws' samples per bin, which this does not count. */
    uint32_t pil_sample_budget;
    bool pil_ring_full;
+   /* DBGC cluster trigger registers the recording's counters use. */
+   uint16_t pil_triggers[8];
+   uint8_t pil_trigger_count;
    // The QCOM layer numbers draws, dispatches and explicit clears together.
    void pil_count_non_draw()
    {

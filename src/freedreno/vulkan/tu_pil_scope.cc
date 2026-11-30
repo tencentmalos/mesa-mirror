@@ -27,8 +27,13 @@ enum : uint32_t {
    a830_drain = 6u << 28, a830_save_cursor = 8u << 28,
 };
 static constexpr uint32_t context_header = 256;
-/* LOPC records carry an 8-bit stream id. */
-static constexpr unsigned max_lanes = 256;
+/* LOPC records carry an 8-bit stream id, which limits distinct counters.
+ * Lanes can repeat a counter: PIL 2026.8 adds one CP ALWAYS_COUNT and
+ * always-on clock lane pair to every trace it starts and never drops the
+ * earlier ones, so one RenderDoc replay process with a trace per metric
+ * passes 97 lanes after 47 traces. Duplicates share a counter. */
+static constexpr unsigned max_counters = 256;
+static constexpr unsigned max_lanes = 1024;
 /* DBGC configuration registers 0x700..0x7df. */
 static constexpr unsigned config_regs = 0xe0;
 struct tu_pil_draw_slots {
@@ -182,7 +187,7 @@ struct tu_pil_state {
    uint32_t groups[max_lanes], selectors[max_lanes];
    uint16_t lane_counter[max_lanes];
    unsigned counter_count = 0;
-   pil_counter counters[max_lanes];
+   pil_counter counters[max_counters];
    /* Why the current lane set reports nothing, or TU_PIL_LANES_ACCEPTED. */
    uint32_t refusal = TU_PIL_LANES_ACCEPTED, refused_group = 0, refused_selector = 0;
    /* SP counters are sampled both in SP_VS and SP_PS: drop every execution. */
@@ -380,6 +385,12 @@ enable_lanes_locked(tu_device *dev, uint32_t mode, uint32_t count, const uint32_
              (state->counters[j].group != groups[i] || state->counters[j].selector != ids[i]))
          j++;
       if (j == state->counter_count) {
+         if (state->counter_count == max_counters) {
+            status.reason = TU_PIL_LANES_TOO_MANY;
+            status.group = groups[i];
+            status.selector = ids[i];
+            return unavailable;
+         }
          auto &c = state->counters[state->counter_count];
          c = {groups[i], ids[i]};
          uint32_t offset = 0;
@@ -509,7 +520,7 @@ reserve_lopc_lanes(VkDevice device, uint32_t mode, uint32_t count, const uint32_
    if (sdk) {
       mesa_logi("PIL SDK enable mode=%u count=%u options=%#x", mode, count, flags);
       if (groups && ids)
-         for (unsigned i = 0; i < MIN2(count, 256u); ++i)
+         for (unsigned i = 0; i < MIN2(count, max_lanes); ++i)
             mesa_logi("PIL SDK lane %u/%u %u:%u", i, count, groups[i], ids[i]);
    }
    if (!(sdk && mode == 1 && flags == 0x3) && (mode != 5 || (flags & ~0x2u) != 0xd5u))
@@ -781,6 +792,22 @@ scope_reg(tu_cs *cs, unsigned reg, uint32_t value)
    tu_cs_emit(cs, value);
 }
 
+/* The scope samples at every draw completion while a cluster trigger is
+ * set, not only at the driver's markers: skipping the markers of the draws
+ * past the budget still filled an 8192-record test ring and hung the GPU.
+ * Clear the triggers instead; the recording reports no results. */
+static void
+stop_scope_triggers(tu_cmd_buffer *cmd, tu_cs *cs)
+{
+   VkResult rc = tu_cs_reserve_space(cs, 2 * cmd->pil_trigger_count);
+   if (rc != VK_SUCCESS) {
+      vk_command_buffer_set_error(&cmd->vk, rc);
+      return;
+   }
+   for (unsigned t = 0; t < cmd->pil_trigger_count; t++)
+      scope_reg(cs, cmd->pil_triggers[t], 0);
+}
+
 static void
 match_config(tu_cs *cs, uint32_t reg, uint32_t expected, uint64_t dst)
 {
@@ -832,6 +859,8 @@ tu_pil_stage_boundary(tu_cmd_buffer *cmd, tu_cs *cs, unsigned stage, bool end)
       if (cmd->state.pass || cmd->pil_context_draw >= 0x400000)
          return;
       if (2ull * cmd->pil_context_draw > cmd->pil_sample_budget) {
+         if (!cmd->pil_ring_full)
+            stop_scope_triggers(cmd, cs);
          cmd->pil_ring_full = true;
          return;
       }
@@ -1444,6 +1473,15 @@ arm_context(VkCommandBuffer handle, tu_scope_monitor *monitor)
       return rc;
    tu_bo *bo = tu_bo_get_ref(item->source);
    cmd->pil_context_bo = bo;
+   cmd->pil_trigger_count = 0;
+   for (unsigned i = 0; i < state->counter_count; i++) {
+      const uint16_t trigger = state->counters[i].trigger;
+      bool known = !trigger;
+      for (unsigned t = 0; t < cmd->pil_trigger_count; t++)
+         known |= cmd->pil_triggers[t] == trigger;
+      if (!known && cmd->pil_trigger_count < ARRAY_SIZE(cmd->pil_triggers))
+         cmd->pil_triggers[cmd->pil_trigger_count++] = trigger;
+   }
    cmd->pil_sample_budget = UINT32_MAX;
    for (unsigned pipe = 0; pipe < 2; pipe++) {
       cmd->pil_ring_offset[pipe] = item->layout.streams[pipe].payload_offset;
@@ -1528,7 +1566,7 @@ command_end(VkCommandBuffer command, tu_scope_monitor *monitor)
       (*link)->rows = cmd->pil_ring_full ? 0 : cmd->pil_context_draw;
       if (cmd->pil_ring_full) {
          mesa_logw("PIL: command buffer with %u draws and dispatches stopped sampling after %u to stay "
-                   "within its record ring; its results are dropped",
+                   "within its record ring (triggers cleared); its results are dropped",
                    cmd->pil_context_draw, cmd->pil_sample_budget / 2);
          (*link)->unrouted = true;
       }
@@ -1981,6 +2019,8 @@ tu_pil_draw_boundary(tu_cmd_buffer *cmd, bool end)
       // Stop sampling before the draws fill the record ring, see
       // pil_sample_budget. The draws keep their numbers.
       const bool full = 2ull * (cmd->pil_context_draw + 1) > cmd->pil_sample_budget;
+      if (full && !cmd->pil_ring_full)
+         stop_scope_triggers(cmd, &cmd->draw_cs);
       cmd->pil_ring_full |= full;
       VkResult rc = full ? VK_SUCCESS : tu_cs_reserve_space(&cmd->draw_cs, 256);
       if (rc != VK_SUCCESS) {
