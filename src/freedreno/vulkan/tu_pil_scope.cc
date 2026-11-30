@@ -15,6 +15,10 @@
 #include <atomic>
 #include <mutex>
 #include <new>
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+#include "util/os_misc.h"
 
 enum : uint32_t { success = 0, unavailable = 4, invalid = 5 };
 enum class scope_kind { command, queue };
@@ -170,8 +174,8 @@ reserve_lopc_lanes(VkDevice device, uint32_t mode, uint32_t count, const uint32_
    if (sdk) {
       mesa_logi("PIL SDK enable mode=%u count=%u options=%#x", mode, count, flags);
       if (groups && ids)
-         for (unsigned i = 0; i < MIN2(count, 16u); ++i)
-            mesa_logi("PIL SDK lane %u:%u", groups[i], ids[i]);
+         for (unsigned i = 0; i < MIN2(count, 64u); ++i)
+            mesa_logi("PIL SDK lane %u/%u %u:%u", i, count, groups[i], ids[i]);
    }
    if (!(sdk && mode == 1 && flags == 0x3) && (mode != 5 || (flags & ~0x2u) != 0xd5u))
       return unavailable;
@@ -639,6 +643,46 @@ static constexpr uint32_t vertex_config_dwords = 121;
 // configuration bits. Mode 2 alone accepts CP events but produces no records.
 static constexpr uint32_t a830_vertex_scope_config = 2u | (1u << 4) | (1u << 8);
 
+/* Discovery only: TU_PIL_SEL=reg:value,... ORs values into the scope
+ * configuration registers below. */
+struct sel_override { uint16_t reg; uint32_t value; };
+static const sel_override *
+sel_overrides(unsigned *count)
+{
+   static sel_override items[24];
+   static unsigned n = 0;
+   static std::once_flag once;
+   std::call_once(once, [] {
+      const char *env = os_get_option("TU_PIL_SEL");
+      while (env && *env && n < ARRAY_SIZE(items)) {
+         char *end = nullptr;
+         unsigned long reg = strtoul(env, &end, 16);
+         if (!end || *end != ':')
+            break;
+         unsigned long value = strtoul(end + 1, &end, 16);
+         items[n++] = {uint16_t(reg), uint32_t(value)};
+         mesa_logi("PIL discovery select %#lx |= %#lx", reg, value);
+         if (!end || *end != ',')
+            break;
+         env = end + 1;
+      }
+   });
+   *count = n;
+   return items;
+}
+
+static uint32_t
+sel_override_value(unsigned reg)
+{
+   unsigned n;
+   const sel_override *items = sel_overrides(&n);
+   uint32_t value = 0;
+   for (unsigned i = 0; i < n; i++)
+      if (items[i].reg == reg)
+         value |= items[i].value;
+   return value;
+}
+
 static void
 emit_vertex_config(tu_cs *cs, const scope_binding *item)
 {
@@ -664,6 +708,7 @@ emit_vertex_config(tu_cs *cs, const scope_binding *item)
             value |= 1;
          else if (reg == 0x710)
             value |= item->cp_mask;
+         value |= sel_override_value(reg);
          tu_cs_emit(cs, value);
       }
    }
@@ -675,7 +720,7 @@ emit_vertex_config(tu_cs *cs, const scope_binding *item)
    tu_cs_emit_qw(cs, 0);
    for (unsigned reg : unselected) {
       tu_cs_emit(cs, reg);
-      tu_cs_emit(cs, 0);
+      tu_cs_emit(cs, sel_override_value(reg));
    }
    /* SDK mode-5 options 0xd5/0xd7 both request bit 6. The provider
     * includes that bit in both timestamp-trigger selections. */
@@ -1552,6 +1597,19 @@ static uint32_t VKAPI_CALL
 sdk_read(tu_scope_monitor *monitor, size_t *size, void *data)
 {
    uint32_t rc = tu_pil_get_v33(monitor, size, data);
+   static std::atomic<unsigned> dumps{0};
+   const char *dir = os_get_option("TU_PIL_DUMP");
+   if (dir && *dir && data && size && *size && rc == success) {
+      const unsigned n = dumps.fetch_add(1, std::memory_order_relaxed);
+      if (n < 256) {
+         char path[256];
+         snprintf(path, sizeof(path), "%s/v33-%d-%03u.bin", dir, (int)getpid(), n);
+         if (FILE *f = fopen(path, "wb")) {
+            fwrite(data, 1, *size, f);
+            fclose(f);
+         }
+      }
+   }
    static std::atomic<unsigned> count{0};
    if (size && count.fetch_add(1, std::memory_order_relaxed) < 96)
       mesa_logi("PIL PI 88 monitor=%p copying=%u bytes=%zu rc=%u", monitor, !!data, *size, rc);
