@@ -58,6 +58,8 @@ struct scope_binding {
    uint32_t config[config_regs];
    uint32_t batch;
    bool unsampled_bv;
+   /* The lane set has counters without a route: executions report nothing. */
+   bool unrouted;
    /* Lane generation the recording was set up for, see tu_pil_state. */
    uint32_t generation;
    tu_lopc_layout layout;
@@ -99,6 +101,8 @@ bv_group(uint32_t group)
 /* Stream ids for BV counters without a route. No record carries them: they
  * are above every BR stream id and the BV_SP range. */
 static constexpr uint32_t unsampled_bv_stream = 200;
+/* Shared stream id of counters without a route. No record carries it. */
+static constexpr uint32_t unrouted_stream = 254;
 
 struct pil_counter {
    uint32_t group, selector, stream;
@@ -108,6 +112,8 @@ struct pil_counter {
    /* A BV counter that is leased but not sampled. Data is valid only while
     * the BV pipe stays idle, which it does without concurrent binning. */
    bool unsampled;
+   /* A counter without an A830 low-overhead route: leased, never sampled. */
+   bool unrouted;
 };
 struct tu_pil_state {
    std::mutex lock;
@@ -194,7 +200,7 @@ unsampled_bv_counter(const tu_pil_state *state, pil_counter *c)
    unsigned used = 0;
    for (unsigned i = 0; i < state->counter_count; i++)
       used += state->counters[i].unsampled;
-   if (unsampled_bv_stream + used > 255)
+   if (unsampled_bv_stream + used >= unrouted_stream)
       return false;
    c->stream = unsampled_bv_stream + used;
    c->pipe = pipe_bv;
@@ -294,6 +300,7 @@ enable_lanes_locked(tu_device *dev, uint32_t mode, uint32_t count, const uint32_
    }
    if (!release_leases(dev))
       return unavailable;
+   unsigned unrouted = 0;
    for (uint32_t i = 0; i < count; i++) {
       unsigned j = 0;
       while (j < state->counter_count &&
@@ -314,12 +321,21 @@ enable_lanes_locked(tu_device *dev, uint32_t mode, uint32_t count, const uint32_
          c.leased = true;
          state->counter_count++;
          if (!route_counter(groups[i], offset, &c) && !unsampled_bv_counter(state, &c)) {
-            status = {1, status.requests, TU_PIL_LANES_NO_ROUTE, mode, count, 0, groups[i], ids[i],
-                      status.flags};
+            /* Refusing the request here leaves the profiling layer unable to
+             * trace again after a few refusals. Accept it, sample nothing for
+             * this counter, drop every execution, and name the first such
+             * lane in the status so that the consumer splits its request. */
+            c.stream = unrouted_stream;
+            c.pipe = pipe_br;
+            c.trigger = c.select = 0;
+            c.unrouted = true;
+            if (!unrouted++) {
+               status.reason = TU_PIL_LANES_NO_ROUTE;
+               status.group = groups[i];
+               status.selector = ids[i];
+            }
             mesa_logw("PIL lane %u:%u: counter register %#x has no A830 low-overhead route",
                       groups[i], ids[i], offset);
-            release_leases(dev);
-            return unavailable;
          }
       }
       state->lane_counter[i] = j;
@@ -332,8 +348,8 @@ enable_lanes_locked(tu_device *dev, uint32_t mode, uint32_t count, const uint32_
    unsigned unsampled = 0;
    for (unsigned i = 0; i < state->counter_count; i++)
       unsampled += state->counters[i].unsampled;
-   mesa_logi("Turnip PIL enabled mode %u with %u lanes on %u counters (%u BV counters unsampled)",
-             mode, count, state->counter_count, unsampled);
+   mesa_logi("Turnip PIL enabled mode %u with %u lanes on %u counters (%u BV counters unsampled, "
+             "%u without route)", mode, count, state->counter_count, unsampled, unrouted);
    return success;
 }
 
@@ -1243,9 +1259,11 @@ allocate_context(tu_device *dev, vk_object_base *parent, scope_binding *item)
    item->lane_count = state_lanes(state, item->lanes);
    scope_config(state, item->config);
    item->batch = scope_batch();
-   item->unsampled_bv = false;
-   for (unsigned i = 0; i < state->counter_count; i++)
+   item->unsampled_bv = item->unrouted = false;
+   for (unsigned i = 0; i < state->counter_count; i++) {
       item->unsampled_bv |= state->counters[i].unsampled;
+      item->unrouted |= state->counters[i].unrouted;
+   }
    item->generation = state->generation;
    uint32_t capacity[2];
    for (unsigned pipe = 0; pipe < 2; pipe++)
@@ -2052,6 +2070,11 @@ bind_streams(VkCommandBuffer handle, tu_scope_monitor *monitor, VkBuffer buffer,
    scope_config(state, item->config);
    item->batch = scope_batch();
    item->generation = state->generation;
+   item->unsampled_bv = item->unrouted = false;
+   for (unsigned i = 0; i < state->counter_count; i++) {
+      item->unsampled_bv |= state->counters[i].unsampled;
+      item->unrouted |= state->counters[i].unrouted;
+   }
    layout.lanes = item->lanes;
    layout.lane_count = item->lane_count;
    if (!tu_scope_lopc_layout_fits(&layout, size))
@@ -2168,6 +2191,10 @@ execution_prefix(void *object)
 {
    auto *execution = static_cast<tu_pil_execution *>(object);
    const auto *item = execution->recording;
+   if (execution->scoped && item->unrouted) {
+      mesa_logw_once("PIL: no results for a lane set with counters that have no low-overhead route");
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+   }
    if (execution->scoped && item->unsampled_bv) {
       /* The end of the scope stores 1 on each pipe that executed it. */
       const auto *words = (const uint32_t *)execution->bo->map;

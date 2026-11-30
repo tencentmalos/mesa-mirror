@@ -100,7 +100,10 @@ enum tu_pil_lane_reason {
    TU_PIL_LANES_UNSUPPORTED_MODE = 1,
    TU_PIL_LANES_TOO_MANY = 2,
    TU_PIL_LANES_NO_COUNTER = 3, /* KGSL has no free counter for the lane */
-   TU_PIL_LANES_NO_ROUTE = 4,   /* no A830 low-overhead route for the counter block */
+   /* No A830 low-overhead route for the counter block. The request is still
+    * accepted, so that the profiling layer keeps working, but every execution
+    * of it is dropped; split the request. */
+   TU_PIL_LANES_NO_ROUTE = 4,
    TU_PIL_LANES_BUSY = 5,       /* recordings hold a different lane set */
 };
 /* The driver writes rows for compute dispatches too, not only for draws. */
