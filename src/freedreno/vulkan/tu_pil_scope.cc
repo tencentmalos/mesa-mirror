@@ -553,9 +553,15 @@ begin(tu_device *dev, scope_kind kind, const void *target, tu_scope_monitor *mon
    for (auto **link = &state->bindings; *link;) {
       auto *it = *link;
       if (it->monitor == monitor) {
-         if (!it->completion)
+         /* The layer reuses a monitor once it has read the previous recording.
+          * A queue scope ends with its own fence; a command recording has
+          * none and is finished when its last submission has completed, or
+          * when it was never submitted. */
+         if (it->kind != scope_kind::command && !it->completion)
             return invalid;
-         if (completed(dev, it) != VK_SUCCESS)
+         if (it->preparing)
+            return unavailable;
+         if ((it->completion || it->last_queue) && completed(dev, it) != VK_SUCCESS)
             return unavailable;
          erase(dev, link);
          continue;
