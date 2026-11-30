@@ -75,8 +75,15 @@ enum : uint8_t { pipe_br = 0, pipe_bv = 1 };
  * A counter register has a fixed LOPC stream id; on BR it is the index of
  * the 64-bit register in the RBBM_PERFCTR file, (offset - 0x1b0) / 2. The
  * DBGC writes a record for it at each sample when the trigger of the cluster
- * that owns its select bit is set. Only routes observed on Odin3 are listed;
- * lanes in other blocks are rejected. */
+ * that owns its select bit is set; a draw's value is the difference between
+ * the samples around it, so the cluster decides which part of the draw the
+ * counter covers. Only routes observed on Odin3 are listed; lanes in other
+ * blocks are rejected.
+ *
+ * The SP counters can be sampled in SP_VS or SP_PS. Vertex-stage countables
+ * use SP_VS; everything else uses SP_PS, the last stage of a draw, so that
+ * fragment and whole-draw counters are not attributed to a later draw. */
+enum a830_countables : uint8_t { countables_all, countables_vs, countables_not_vs };
 struct a830_route {
    uint32_t group;        /* KGSL perfcounter group */
    uint16_t first, slots; /* counter register of slot 0, number of slots */
@@ -85,12 +92,37 @@ struct a830_route {
    uint16_t trigger;      /* cluster trigger register */
    uint16_t select;       /* select word holding slot 0 */
    uint8_t bit;           /* select bit of slot 0 */
+   uint8_t countables;    /* a830_countables */
 };
 static const a830_route a830_routes[] = {
-   {0,  0x1b0, 14, 0,   pipe_br, 0x701, 0x710, 0}, /* CP, FE_US */
-   {10, 0x26e, 24, 95,  pipe_br, 0x7a2, 0x7b1, 0}, /* SP, SP_VS */
-   {49, 0x2fc, 12, 171, pipe_bv, 0x7a9, 0x7c9, 0}, /* BV_SP, BV SP_VS */
+   {0,  0x1b0, 14, 0,   pipe_br, 0x701, 0x710, 0, countables_all},     /* CP, FE_US */
+   {6,  0x216, 4,  51,  pipe_br, 0x7a4, 0x7b7, 0, countables_all},     /* TSE, GRAS */
+   {10, 0x26e, 24, 95,  pipe_br, 0x7a2, 0x7b1, 0, countables_vs},      /* SP, SP_VS */
+   {10, 0x26e, 24, 95,  pipe_br, 0x7a5, 0x7ba, 0, countables_not_vs},  /* SP, SP_PS */
+   {49, 0x2fc, 12, 171, pipe_bv, 0x7a9, 0x7c9, 0, countables_all},     /* BV_SP, BV SP_VS */
 };
+
+/* A8XX SP countables that count vertex-stage work only. */
+static bool
+sp_vertex_countable(uint32_t selector)
+{
+   switch (selector) {
+   case 12: /* VS_STAGE_WAVE_CYCLES */
+   case 13: /* VS_STAGE_WAVE_SAMPLES */
+   case 15: /* VS_STAGE_DURATION_CYCLES */
+   case 33: /* VS_STAGE_TEX_INSTRUCTIONS */
+   case 34: /* VS_STAGE_EFU_INSTRUCTIONS */
+   case 35: /* VS_STAGE_FULL_ALU_INSTRUCTIONS */
+   case 36: /* VS_STAGE_HALF_ALU_INSTRUCTIONS */
+   case 43: /* VS_INSTRUCTIONS */
+   case 60: /* VS_STAGE_HALF_EFU_INSTRUCTIONS */
+   case 75: /* WORKING_EU_VS_STAGE */
+   case 76: /* ANY_EU_WORKING_VS_STAGE */
+      return true;
+   default:
+      return false;
+   }
+}
 static constexpr uint32_t group_alwayson = 27;
 /* KGSL BV_CP (44) .. BV_RB (56). */
 static bool
@@ -161,7 +193,7 @@ release_leases(tu_device *dev)
 
 /* Map a leased counter register to its A830 low-overhead route. */
 static bool
-route_counter(uint32_t group, uint32_t offset, pil_counter *c)
+route_counter(uint32_t group, uint32_t selector, uint32_t offset, pil_counter *c)
 {
    c->trigger = c->select = 0;
    c->bit = 0;
@@ -177,6 +209,9 @@ route_counter(uint32_t group, uint32_t offset, pil_counter *c)
    for (const auto &r : a830_routes) {
       if (r.group != group || offset < r.first || offset >= r.first + 2u * r.slots ||
           ((offset - r.first) & 1))
+         continue;
+      if ((r.countables == countables_vs && !sp_vertex_countable(selector)) ||
+          (r.countables == countables_not_vs && sp_vertex_countable(selector)))
          continue;
       const unsigned slot = (offset - r.first) / 2;
       c->stream = r.stream + slot;
@@ -320,7 +355,7 @@ enable_lanes_locked(tu_device *dev, uint32_t mode, uint32_t count, const uint32_
          }
          c.leased = true;
          state->counter_count++;
-         if (!route_counter(groups[i], offset, &c) && !unsampled_bv_counter(state, &c)) {
+         if (!route_counter(groups[i], ids[i], offset, &c) && !unsampled_bv_counter(state, &c)) {
             /* Refusing the request here leaves the profiling layer unable to
              * trace again after a few refusals. Accept it, sample nothing for
              * this counter, drop every execution, and name the first such
