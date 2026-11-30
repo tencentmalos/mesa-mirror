@@ -826,6 +826,10 @@ tu_pil_stage_boundary(tu_cmd_buffer *cmd, tu_cs *cs, unsigned stage, bool end)
    if (stage == TU_PIL_STAGE_DISPATCH && !cmd->pil_stages) {
       if (cmd->state.pass || cmd->pil_context_draw >= 0x400000)
          return;
+      if (2ull * cmd->pil_context_draw > cmd->pil_sample_budget) {
+         cmd->pil_ring_full = true;
+         return;
+      }
       VkResult result = tu_cs_reserve_space(cs, 6);
       if (result != VK_SUCCESS) {
          vk_command_buffer_set_error(&cmd->vk, result);
@@ -1346,12 +1350,13 @@ scope_context_boundary(tu_cmd_buffer *cmd, scope_binding *item, bool end,
 }
 
 /* Records per pipe in a command-local ring. A sample writes one record per
- * selected counter of the pipe plus its marker and two timestamps. Size for
- * the largest command buffers seen (GoW4: 949 draws and dispatches, about
- * 1900 samples) with margin. The DBGC wraps the ring without telling, so a
- * command buffer with more samples than its ring holds keeps its commands but
- * reports no results, see command_end(). */
-static constexpr uint32_t ring_samples = 4096;
+ * selected counter of the pipe plus its marker and two timestamps. The A830
+ * scope does not stop at the end of the ring: a command buffer that samples
+ * more than it holds faults the GPU (device lost). Draws and dispatches may
+ * use half of the ring, see pil_sample_budget; the rest is for the context,
+ * surface and bin packets. The largest GoW4 command buffer has 949 draws and
+ * dispatches, about 1900 samples. */
+static constexpr uint32_t ring_samples = 8192;
 static constexpr uint32_t min_ring_records = 16384, max_ring_records = 1u << 20;
 
 static uint32_t
@@ -1434,8 +1439,15 @@ arm_context(VkCommandBuffer handle, tu_scope_monitor *monitor)
       return rc;
    tu_bo *bo = tu_bo_get_ref(item->source);
    cmd->pil_context_bo = bo;
-   for (unsigned pipe = 0; pipe < 2; pipe++)
+   cmd->pil_sample_budget = UINT32_MAX;
+   for (unsigned pipe = 0; pipe < 2; pipe++) {
       cmd->pil_ring_offset[pipe] = item->layout.streams[pipe].payload_offset;
+      if (pipe < item->layout.stream_count)
+         cmd->pil_sample_budget =
+            MIN2(cmd->pil_sample_budget,
+                 item->layout.streams[pipe].capacity_records / records_per_sample(item, pipe) / 2);
+   }
+   cmd->pil_ring_full = false;
    ++state->recordings;
    cmd->pil_context_active = true;
    cmd->pil_context_draw = 0;
@@ -1508,19 +1520,11 @@ command_end(VkCommandBuffer command, tu_scope_monitor *monitor)
       TU_CALLX(cmd->device, tu_emit_cache_flush)(cmd);
       cmd->pil_draw_slots = nullptr;
       (*link)->recorded = true;
-      /* Each draw, dispatch or stage takes a begin and an end sample, plus a
-       * few for the context. Drop the results rather than let the ring wrap. */
-      const uint64_t samples = 2ull * cmd->pil_context_draw + 8;
-      for (unsigned pipe = 0; pipe < (*link)->layout.stream_count && pipe < 2; pipe++) {
-         const uint64_t per_sample = records_per_sample(*link, pipe);
-         if (samples * per_sample > (*link)->layout.streams[pipe].capacity_records) {
-            if (!(*link)->unrouted)
-               mesa_logw("PIL: command buffer with %u draws needs %llu records, its ring holds %u; "
-                         "its results are dropped",
-                         cmd->pil_context_draw, (unsigned long long)(samples * per_sample),
-                         (*link)->layout.streams[pipe].capacity_records);
-            (*link)->unrouted = true;
-         }
+      if (cmd->pil_ring_full) {
+         mesa_logw("PIL: command buffer with %u draws and dispatches stopped sampling after %u to stay "
+                   "within its record ring; its results are dropped",
+                   cmd->pil_context_draw, cmd->pil_sample_budget / 2);
+         (*link)->unrouted = true;
       }
       return success;
    }
@@ -1968,14 +1972,18 @@ tu_pil_draw_boundary(tu_cmd_buffer *cmd, bool end)
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_TOO_MANY_OBJECTS);
          return;
       }
-      VkResult rc = tu_cs_reserve_space(&cmd->draw_cs, 256);
+      // Stop sampling before the draws fill the record ring, see
+      // pil_sample_budget. The draws keep their numbers.
+      const bool full = 2ull * (cmd->pil_context_draw + 1) > cmd->pil_sample_budget;
+      cmd->pil_ring_full |= full;
+      VkResult rc = full ? VK_SUCCESS : tu_cs_reserve_space(&cmd->draw_cs, 256);
       if (rc != VK_SUCCESS) {
          vk_command_buffer_set_error(&cmd->vk, rc);
          return;
       }
       const uint32_t modes[] = {CP_COND_REG_EXEC_0_GMEM | CP_COND_REG_EXEC_0_SYSMEM,
                                 CP_COND_REG_EXEC_0_BINNING};
-      for (unsigned phase = 0; phase < ARRAY_SIZE(modes); phase++) {
+      for (unsigned phase = 0; !full && phase < ARRAY_SIZE(modes); phase++) {
          tu_cond_exec_start(&cmd->draw_cs, CP_COND_REG_EXEC_0_MODE(RENDER_MODE) | modes[phase]);
          if (!end && cmd->pil_context_draw == 0) {
             for (unsigned pipe = 0; pipe < 2; pipe++) {
