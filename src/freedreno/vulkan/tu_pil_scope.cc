@@ -58,6 +58,8 @@ struct scope_binding {
    uint32_t config[config_regs];
    uint32_t batch;
    bool unsampled_bv;
+   /* Lane generation the recording was set up for, see tu_pil_state. */
+   uint32_t generation;
    tu_lopc_layout layout;
    bool recorded, ending, writable, writer_armed;
    unsigned preparing;
@@ -112,6 +114,9 @@ struct tu_pil_state {
    bool enabled = false;
    bool sdk = false;
    unsigned recordings = 0;
+   /* Bumped when a new lane set replaces one that finished recordings still
+    * reference. Those recordings then report nothing. */
+   uint32_t generation = 0;
    /* Requested lanes in order; duplicates share a counter. */
    unsigned count = 0;
    uint32_t groups[max_lanes], selectors[max_lanes];
@@ -269,15 +274,23 @@ enable_lanes_locked(tu_device *dev, uint32_t mode, uint32_t count, const uint32_
    }
 
    if (state->enabled || state->recordings) {
-      /* Recorded command buffers reference the leased counters. */
-      if (!same_request(state, sdk, count, groups, ids)) {
+      if (same_request(state, sdk, count, groups, ids)) {
+         state->enabled = true;
+         return success;
+      }
+      /* A trace with another lane set is still running. */
+      if (state->enabled) {
          status.reason = TU_PIL_LANES_BUSY;
-         mesa_logw("PIL: a different set of %u lanes is requested while %u recordings still hold "
-                   "the current %u", count, state->recordings, state->count);
+         mesa_logw("PIL: a different set of %u lanes is requested while the current %u are traced",
+                   count, state->count);
          return unavailable;
       }
-      state->enabled = true;
-      return success;
+      /* The previous trace ended, but command buffers recorded during it are
+       * not reset yet. They stay valid; their scopes were set up for the old
+       * lanes, so from now on their executions report nothing. */
+      mesa_logi("PIL: %u recordings of the previous %u lanes will report no results", state->recordings,
+                state->count);
+      state->generation++;
    }
    if (!release_leases(dev))
       return unavailable;
@@ -1227,6 +1240,7 @@ allocate_context(tu_device *dev, vk_object_base *parent, scope_binding *item)
    item->unsampled_bv = false;
    for (unsigned i = 0; i < state->counter_count; i++)
       item->unsampled_bv |= state->counters[i].unsampled;
+   item->generation = state->generation;
    uint32_t capacity[2];
    for (unsigned pipe = 0; pipe < 2; pipe++)
       capacity[pipe] = CLAMP(records_per_sample(item, pipe) * ring_samples, min_ring_records,
@@ -2031,6 +2045,7 @@ bind_streams(VkCommandBuffer handle, tu_scope_monitor *monitor, VkBuffer buffer,
    item->lane_count = state_lanes(state, item->lanes);
    scope_config(state, item->config);
    item->batch = scope_batch();
+   item->generation = state->generation;
    layout.lanes = item->lanes;
    layout.lane_count = item->lane_count;
    if (!tu_scope_lopc_layout_fits(&layout, size))
@@ -2230,6 +2245,9 @@ tu_pil_prepare_execution(tu_queue *queue, tu_cmd_buffer *cmd,
    while (item && !(item->recorded && item->target == cmd))
       item = item->next;
    if (!item)
+      return VK_SUCCESS;
+   /* Recorded for a lane set that has since been replaced. */
+   if (item->source && item->generation != state->generation)
       return VK_SUCCESS;
 
    auto *execution = new (std::nothrow) tu_pil_execution{};
