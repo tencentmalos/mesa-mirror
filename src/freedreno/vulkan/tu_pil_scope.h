@@ -90,3 +90,29 @@ typedef const struct tu_pil_scope_diagnostic *(VKAPI_PTR *tu_get_scope_diagnosti
 #ifdef __cplusplus
 const tu_pil_scope_diagnostic *VKAPI_CALL tu_pil_get_diagnostic(VkDevice device, uint32_t version);
 #endif
+
+/* vkGetPilLaneStatusMESA: the outcome of the last lane request (PI 80/92),
+ * so that RenderDoc can split a metric group the driver cannot sample at
+ * once. Private to the RenderDoc for Pico replay; requires pil_readback. */
+enum tu_pil_lane_reason {
+   TU_PIL_LANES_ACCEPTED = 0,
+   TU_PIL_LANES_UNSUPPORTED_MODE = 1,
+   TU_PIL_LANES_TOO_MANY = 2,
+   TU_PIL_LANES_NO_COUNTER = 3, /* KGSL has no free counter for the lane */
+   TU_PIL_LANES_NO_ROUTE = 4,   /* no A830 low-overhead route for the counter block */
+   TU_PIL_LANES_BUSY = 5,       /* recordings hold a different lane set */
+};
+/* The driver writes rows for compute dispatches too, not only for draws. */
+#define TU_PIL_LANE_STATUS_DISPATCH_ROWS 0x1u
+struct tu_pil_lane_status {
+   uint32_t version; /* 1 */
+   uint32_t requests;
+   uint32_t reason;
+   uint32_t mode, lanes, counters;
+   uint32_t group, selector; /* first lane that was refused */
+   uint32_t flags;
+};
+typedef VkResult (VKAPI_PTR *tu_get_pil_lane_status)(VkDevice, struct tu_pil_lane_status *);
+#ifdef __cplusplus
+VkResult VKAPI_CALL tu_pil_get_lane_status(VkDevice device, tu_pil_lane_status *status);
+#endif

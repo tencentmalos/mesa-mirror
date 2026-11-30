@@ -106,6 +106,7 @@ struct tu_pil_state {
    unsigned counter_count = 0;
    pil_counter counters[max_lanes];
    scope_binding *bindings = nullptr;
+   tu_pil_lane_status status = {1};
 };
 
 void
@@ -173,17 +174,55 @@ same_request(const tu_pil_state *state, bool sdk, uint32_t count, const uint32_t
           !memcmp(state->selectors, ids, count * sizeof(ids[0]));
 }
 
+static uint32_t enable_lanes_locked(tu_device *dev, uint32_t mode, uint32_t count,
+                                    const uint32_t *groups, const uint32_t *ids, bool sdk);
+
 static uint32_t VKAPI_CALL
 enable_lanes(VkDevice device, uint32_t mode, uint32_t count, const uint32_t *groups,
              const uint32_t *ids, bool sdk)
 {
    VK_FROM_HANDLE(tu_device, dev, device);
-   if (!dev || !groups || !ids || !count)
+   if (!dev || !dev->pil_scope)
+      return dev ? unavailable : invalid;
+   auto *state = dev->pil_scope;
+   std::lock_guard<std::mutex> guard(state->lock);
+   auto &status = state->status;
+   status = {1, status.requests + 1, TU_PIL_LANES_ACCEPTED, mode, count};
+   status.flags = TU_PIL_LANE_STATUS_DISPATCH_ROWS;
+   const uint32_t rc = enable_lanes_locked(dev, mode, count, groups, ids, sdk);
+   status.counters = state->counter_count;
+   if (rc != success && status.reason == TU_PIL_LANES_ACCEPTED)
+      status.reason = TU_PIL_LANES_UNSUPPORTED_MODE;
+   return rc;
+}
+
+VkResult VKAPI_CALL
+tu_pil_get_lane_status(VkDevice device, tu_pil_lane_status *out)
+{
+   VK_FROM_HANDLE(tu_device, dev, device);
+   if (!dev || !dev->pil_scope || !out)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   std::lock_guard<std::mutex> guard(dev->pil_scope->lock);
+   *out = dev->pil_scope->status;
+   return VK_SUCCESS;
+}
+
+static uint32_t
+enable_lanes_locked(tu_device *dev, uint32_t mode, uint32_t count, const uint32_t *groups,
+                    const uint32_t *ids, bool sdk)
+{
+   auto *state = dev->pil_scope;
+   auto &status = state->status;
+   if (!groups || !ids || !count)
       return invalid;
    if (sdk && (dev->physical_device->dev_id.chip_id != 0x44050000 ||
                !dev->physical_device->has_preemption))
       return unavailable;
-   if (!dev->pil_scope || count > max_lanes || (mode != 5 && !(sdk && mode == 1)))
+   if (count > max_lanes) {
+      status.reason = TU_PIL_LANES_TOO_MANY;
+      return unavailable;
+   }
+   if (mode != 5 && !(sdk && mode == 1))
       return unavailable;
    /* The stage trace samples only the CP and always-on clocks. */
    if (mode == 1) {
@@ -196,11 +235,10 @@ enable_lanes(VkDevice device, uint32_t mode, uint32_t count, const uint32_t *gro
          return unavailable;
    }
 
-   auto *state = dev->pil_scope;
-   std::lock_guard<std::mutex> guard(state->lock);
    if (state->enabled || state->recordings) {
       /* Recorded command buffers reference the leased counters. */
       if (!same_request(state, sdk, count, groups, ids)) {
+         status.reason = TU_PIL_LANES_BUSY;
          mesa_logw("PIL: a different set of %u lanes is requested while %u recordings still hold "
                    "the current %u", count, state->recordings, state->count);
          return unavailable;
@@ -221,6 +259,8 @@ enable_lanes(VkDevice device, uint32_t mode, uint32_t count, const uint32_t *gro
          uint32_t offset = 0;
          int err = dev->instance->knl->pil_counter_lease(dev, groups[i], ids[i], &offset);
          if (err) {
+            status = {1, status.requests, TU_PIL_LANES_NO_COUNTER, mode, count, 0, groups[i], ids[i],
+                      status.flags};
             mesa_logw("PIL lane %u:%u: no free KGSL counter (%d)", groups[i], ids[i], err);
             release_leases(dev);
             return unavailable;
@@ -228,6 +268,8 @@ enable_lanes(VkDevice device, uint32_t mode, uint32_t count, const uint32_t *gro
          c.leased = true;
          state->counter_count++;
          if (!route_counter(groups[i], offset, &c)) {
+            status = {1, status.requests, TU_PIL_LANES_NO_ROUTE, mode, count, 0, groups[i], ids[i],
+                      status.flags};
             mesa_logw("PIL lane %u:%u: counter register %#x has no A830 low-overhead route",
                       groups[i], ids[i], offset);
             release_leases(dev);
@@ -596,6 +638,22 @@ tu_pil_stage_boundary(tu_cmd_buffer *cmd, tu_cs *cs, unsigned stage, bool end)
 {
    if (!cmd->pil_context_active || !cmd->pil_sdk_draws)
       return;
+   // In the draw trace a dispatch is a row like a draw: the layer gives it the
+   // next ordinal (pil_count_non_draw ran before tu_dispatch). Unlike a draw,
+   // nothing samples at its completion, so the end marker carries its own
+   // sample, which the pipeline takes after the dispatch.
+   if (stage == TU_PIL_STAGE_DISPATCH && !cmd->pil_stages) {
+      if (cmd->state.pass || cmd->pil_context_draw >= 0x400000)
+         return;
+      VkResult result = tu_cs_reserve_space(cs, 6);
+      if (result != VK_SUCCESS) {
+         vk_command_buffer_set_error(&cmd->vk, result);
+         return;
+      }
+      const uint32_t id = (3u << 27) | cmd->pil_context_draw;
+      scope_marker(cs, id | ((end ? 1u : 3u) << 22), 2);
+      return;
+   }
    // Dispatch and standalone transfers run on the command stream outside a render pass.
    if (stage == TU_PIL_STAGE_DISPATCH || stage == TU_PIL_STAGE_BLIT) {
       if (!cmd->pil_stages || cmd->state.pass)
