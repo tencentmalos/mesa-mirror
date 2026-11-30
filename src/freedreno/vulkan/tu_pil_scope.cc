@@ -2229,18 +2229,23 @@ execution_prefix(void *object)
 {
    auto *execution = static_cast<tu_pil_execution *>(object);
    const auto *item = execution->recording;
+   /* Drop a result by emptying its record streams. Failing here instead
+    * leaves the profiling layer to parse an unprepared blob, which crashed it. */
+   bool drop = false;
    if (execution->scoped && item->unrouted) {
       mesa_logw_once("PIL: no results for a lane set with counters that have no low-overhead route");
-      return VK_ERROR_FEATURE_NOT_PRESENT;
+      drop = true;
    }
-   if (execution->scoped && item->unsampled_bv) {
-      /* The end of the scope stores 1 on each pipe that executed it. */
-      const auto *words = (const uint32_t *)execution->bo->map;
-      if (words[(item->saved + 32) / 4 + pipe_bv] == 1) {
-         mesa_logw("PIL: dropping submission %u, its BV pipe ran with unsampled BV counters",
-                   execution->submit_id);
-         return VK_ERROR_FEATURE_NOT_PRESENT;
-      }
+   auto *words = (uint32_t *)execution->bo->map;
+   /* The end of the scope stores 1 on each pipe that executed it. */
+   if (execution->scoped && item->unsampled_bv && words[(item->saved + 32) / 4 + pipe_bv] == 1) {
+      mesa_logw("PIL: dropping submission %u, its BV pipe ran with unsampled BV counters",
+                execution->submit_id);
+      drop = true;
+   }
+   if (drop) {
+      for (unsigned pipe = 0; pipe < 2; pipe++)
+         words[(item->layout.streams[pipe].status_offset + 8) / 4] = 0;
    }
    return write_submit_prefix(execution->queue->device, execution->bo, execution->clock,
                               execution->submit_id);
