@@ -221,7 +221,7 @@ enable_lanes(VkDevice device, uint32_t mode, uint32_t count, const uint32_t *gro
    std::lock_guard<std::mutex> guard(state->lock);
    auto &status = state->status;
    status = {1, status.requests + 1, TU_PIL_LANES_ACCEPTED, mode, count};
-   status.flags = TU_PIL_LANE_STATUS_DISPATCH_ROWS;
+   status.flags = TU_PIL_LANE_STATUS_DISPATCH_ROWS | TU_PIL_LANE_STATUS_TRANSFER_STAGES;
    const uint32_t rc = enable_lanes_locked(dev, mode, count, groups, ids, sdk);
    status.counters = state->counter_count;
    if (rc != success && status.reason == TU_PIL_LANES_ACCEPTED)

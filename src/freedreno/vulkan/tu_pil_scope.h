@@ -105,6 +105,10 @@ enum tu_pil_lane_reason {
 };
 /* The driver writes rows for compute dispatches too, not only for draws. */
 #define TU_PIL_LANE_STATUS_DISPATCH_ROWS 0x1u
+/* CopyBufferToImage, CopyImageToBuffer, BlitImage, ResolveImage, UpdateBuffer
+ * and Clear{Color,DepthStencil}Image report a Blit stage, like CopyBuffer,
+ * CopyImage and FillBuffer. Drivers without this flag emit no stage for them. */
+#define TU_PIL_LANE_STATUS_TRANSFER_STAGES 0x2u
 struct tu_pil_lane_status {
    uint32_t version; /* 1 */
    uint32_t requests;
