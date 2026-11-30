@@ -105,6 +105,15 @@ enum tu_pil_lane_reason {
     * of it is dropped; split the request. */
    TU_PIL_LANES_NO_ROUTE = 4,
    TU_PIL_LANES_BUSY = 5,       /* recordings hold a different lane set */
+   /* The counter's only route samples it after work of later draws has
+    * reached it (TSE front-end countables at the GRAS trigger), so a draw's
+    * value would include part of the next ones. Handled like NO_ROUTE. */
+   TU_PIL_LANES_LATE_SAMPLE = 6,
+   /* The SP lanes are sampled both at the vertex stage and at the fragment
+    * stage; their per-draw differences cover different intervals. Accepted,
+    * every execution dropped; request vertex-stage and fragment-stage SP
+    * counters separately. group/selector name the first vertex-stage lane. */
+   TU_PIL_LANES_MIXED_SAMPLE_POINTS = 7,
 };
 /* The driver writes rows for compute dispatches too, not only for draws. */
 #define TU_PIL_LANE_STATUS_DISPATCH_ROWS 0x1u

@@ -58,7 +58,8 @@ struct scope_binding {
    uint32_t config[config_regs];
    uint32_t batch;
    bool unsampled_bv;
-   /* The lane set has counters without a route: executions report nothing. */
+   /* Executions report nothing: the lane set has counters without a route
+    * (or sampled too late), or samples SP counters at two points. */
    bool unrouted;
    /* Lane generation the recording was set up for, see tu_pil_state. */
    uint32_t generation;
@@ -82,8 +83,19 @@ enum : uint8_t { pipe_br = 0, pipe_bv = 1 };
  *
  * The SP counters can be sampled in SP_VS or SP_PS. Vertex-stage countables
  * use SP_VS; everything else uses SP_PS, the last stage of a draw, so that
- * fragment and whole-draw counters are not attributed to a later draw. */
-enum a830_countables : uint8_t { countables_all, countables_vs, countables_not_vs };
+ * fragment and whole-draw counters are not attributed to a later draw.
+ *
+ * The GRAS trigger samples the TSE back end correctly. Its front-end
+ * countables have advanced into the next draws by the time it fires (GoW4:
+ * FE_INPUT_PRIM gives 160 and 0 for two consecutive 80-triangle draws, and
+ * 17% of the frame's primitives move between draws from run to run while
+ * BE_OUTPUT_VISIBLE_PRIM is stable), so they are refused. */
+enum a830_countables : uint8_t {
+   countables_all,
+   countables_vs,
+   countables_not_vs,
+   countables_tse_be,
+};
 struct a830_route {
    uint32_t group;        /* KGSL perfcounter group */
    uint16_t first, slots; /* counter register of slot 0, number of slots */
@@ -96,7 +108,7 @@ struct a830_route {
 };
 static const a830_route a830_routes[] = {
    {0,  0x1b0, 14, 0,   pipe_br, 0x701, 0x710, 0, countables_all},     /* CP, FE_US */
-   {6,  0x216, 4,  51,  pipe_br, 0x7a4, 0x7b7, 0, countables_all},     /* TSE, GRAS */
+   {6,  0x216, 4,  51,  pipe_br, 0x7a4, 0x7b7, 0, countables_tse_be},  /* TSE, GRAS */
    {10, 0x26e, 24, 95,  pipe_br, 0x7a2, 0x7b1, 0, countables_vs},      /* SP, SP_VS */
    {10, 0x26e, 24, 95,  pipe_br, 0x7a5, 0x7ba, 0, countables_not_vs},  /* SP, SP_PS */
    {49, 0x2fc, 12, 171, pipe_bv, 0x7a9, 0x7c9, 0, countables_all},     /* BV_SP, BV SP_VS */
@@ -123,7 +135,15 @@ sp_vertex_countable(uint32_t selector)
       return false;
    }
 }
+/* A8XX TSE countables of the back end: BE_* (1-33, 61). */
+static bool
+tse_back_end_countable(uint32_t selector)
+{
+   return selector <= 33 || selector == 61;
+}
 static constexpr uint32_t group_alwayson = 27;
+static constexpr uint32_t group_sp = 10;
+static constexpr uint16_t trigger_sp_vs = 0x7a2, trigger_sp_ps = 0x7a5;
 /* KGSL BV_CP (44) .. BV_RB (56). */
 static bool
 bv_group(uint32_t group)
@@ -161,6 +181,10 @@ struct tu_pil_state {
    uint16_t lane_counter[max_lanes];
    unsigned counter_count = 0;
    pil_counter counters[max_lanes];
+   /* Why the current lane set reports nothing, or TU_PIL_LANES_ACCEPTED. */
+   uint32_t refusal = TU_PIL_LANES_ACCEPTED, refused_group = 0, refused_selector = 0;
+   /* SP counters are sampled both in SP_VS and SP_PS: drop every execution. */
+   bool mixed_sample_points = false;
    scope_binding *bindings = nullptr;
    tu_pil_lane_status status = {1};
 };
@@ -191,8 +215,10 @@ release_leases(tu_device *dev)
    return released;
 }
 
+enum route_result { route_none, route_ok, route_late };
+
 /* Map a leased counter register to its A830 low-overhead route. */
-static bool
+static route_result
 route_counter(uint32_t group, uint32_t selector, uint32_t offset, pil_counter *c)
 {
    c->trigger = c->select = 0;
@@ -202,10 +228,11 @@ route_counter(uint32_t group, uint32_t selector, uint32_t offset, pil_counter *c
       /* The clock is carried by the timestamp records, not by a select bit.
        * Its descriptor is zero outside the always-on register range. */
       if (offset != 974 && offset != 2279)
-         return false;
+         return route_none;
       c->stream = offset == 974 ? 155u : 0u;
-      return true;
+      return route_ok;
    }
+   bool late = false;
    for (const auto &r : a830_routes) {
       if (r.group != group || offset < r.first || offset >= r.first + 2u * r.slots ||
           ((offset - r.first) & 1))
@@ -213,15 +240,19 @@ route_counter(uint32_t group, uint32_t selector, uint32_t offset, pil_counter *c
       if ((r.countables == countables_vs && !sp_vertex_countable(selector)) ||
           (r.countables == countables_not_vs && sp_vertex_countable(selector)))
          continue;
+      if (r.countables == countables_tse_be && !tse_back_end_countable(selector)) {
+         late = true;
+         continue;
+      }
       const unsigned slot = (offset - r.first) / 2;
       c->stream = r.stream + slot;
       c->pipe = r.pipe;
       c->trigger = r.trigger;
       c->select = r.select + (r.bit + slot) / 32;
       c->bit = (r.bit + slot) % 32;
-      return true;
+      return route_ok;
    }
-   return false;
+   return late ? route_late : route_none;
 }
 
 /* The BV pipe runs only the binning pass of concurrent binning. A BV counter
@@ -317,6 +348,9 @@ enable_lanes_locked(tu_device *dev, uint32_t mode, uint32_t count, const uint32_
    if (state->enabled || state->recordings) {
       if (same_request(state, sdk, count, groups, ids)) {
          state->enabled = true;
+         status.reason = state->refusal;
+         status.group = state->refused_group;
+         status.selector = state->refused_selector;
          return success;
       }
       /* A trace with another lane set is still running. */
@@ -365,7 +399,8 @@ enable_lanes_locked(tu_device *dev, uint32_t mode, uint32_t count, const uint32_
          }
          c.leased = true;
          state->counter_count++;
-         if (!route_counter(groups[i], ids[i], offset, &c) && !unsampled_bv_counter(state, &c)) {
+         const route_result route = route_counter(groups[i], ids[i], offset, &c);
+         if (route != route_ok && !unsampled_bv_counter(state, &c)) {
             /* Refusing the request here leaves the profiling layer unable to
              * trace again after a few refusals. Accept it, sample nothing for
              * this counter, drop every execution, and name the first such
@@ -375,16 +410,46 @@ enable_lanes_locked(tu_device *dev, uint32_t mode, uint32_t count, const uint32_
             c.trigger = c.select = 0;
             c.unrouted = true;
             if (!unrouted++) {
-               status.reason = TU_PIL_LANES_NO_ROUTE;
+               status.reason = route == route_late ? TU_PIL_LANES_LATE_SAMPLE : TU_PIL_LANES_NO_ROUTE;
                status.group = groups[i];
                status.selector = ids[i];
             }
-            mesa_logw("PIL lane %u:%u: counter register %#x has no A830 low-overhead route",
-                      groups[i], ids[i], offset);
+            if (route == route_late)
+               mesa_logw("PIL lane %u:%u: TSE front-end counter, sampled after later draws reach it",
+                         groups[i], ids[i]);
+            else
+               mesa_logw("PIL lane %u:%u: counter register %#x has no A830 low-overhead route",
+                         groups[i], ids[i], offset);
          }
       }
       state->lane_counter[i] = j;
    }
+   /* A per-draw SP_VS difference and an SP_PS difference cover different
+    * intervals; a metric that relates them is wrong for small draws (GoW4:
+    * "% Shader ALU Capacity Utilized" up to 8781%). */
+   const pil_counter *vs = nullptr;
+   bool ps = false;
+   for (unsigned i = 0; i < state->counter_count; i++) {
+      const auto &c = state->counters[i];
+      if (c.group != group_sp || c.unrouted)
+         continue;
+      if (c.trigger == trigger_sp_vs && !vs)
+         vs = &c;
+      ps |= c.trigger == trigger_sp_ps;
+   }
+   state->mixed_sample_points = vs && ps;
+   if (state->mixed_sample_points) {
+      if (!unrouted) {
+         status.reason = TU_PIL_LANES_MIXED_SAMPLE_POINTS;
+         status.group = vs->group;
+         status.selector = vs->selector;
+      }
+      mesa_logw("PIL: SP lanes are sampled at both SP_VS and SP_PS (first vertex-stage lane %u:%u); "
+                "executions report nothing", vs->group, vs->selector);
+   }
+   state->refusal = status.reason;
+   state->refused_group = status.group;
+   state->refused_selector = status.selector;
    memcpy(state->groups, groups, count * sizeof(groups[0]));
    memcpy(state->selectors, ids, count * sizeof(ids[0]));
    state->count = count;
@@ -1305,7 +1370,8 @@ allocate_context(tu_device *dev, vk_object_base *parent, scope_binding *item)
    item->lane_count = state_lanes(state, item->lanes);
    scope_config(state, item->config);
    item->batch = scope_batch();
-   item->unsampled_bv = item->unrouted = false;
+   item->unsampled_bv = false;
+   item->unrouted = state->mixed_sample_points;
    for (unsigned i = 0; i < state->counter_count; i++) {
       item->unsampled_bv |= state->counters[i].unsampled;
       item->unrouted |= state->counters[i].unrouted;
@@ -2118,7 +2184,8 @@ bind_streams(VkCommandBuffer handle, tu_scope_monitor *monitor, VkBuffer buffer,
    scope_config(state, item->config);
    item->batch = scope_batch();
    item->generation = state->generation;
-   item->unsampled_bv = item->unrouted = false;
+   item->unsampled_bv = false;
+   item->unrouted = state->mixed_sample_points;
    for (unsigned i = 0; i < state->counter_count; i++) {
       item->unsampled_bv |= state->counters[i].unsampled;
       item->unrouted |= state->counters[i].unrouted;
