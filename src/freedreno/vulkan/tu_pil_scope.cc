@@ -1347,8 +1347,10 @@ scope_context_boundary(tu_cmd_buffer *cmd, scope_binding *item, bool end,
 
 /* Records per pipe in a command-local ring. A sample writes one record per
  * selected counter of the pipe plus its marker and two timestamps. Size for
- * the largest command buffers seen (about 2000 samples) with margin; a
- * command buffer that may exceed it is rejected at its end. */
+ * the largest command buffers seen (GoW4: 949 draws and dispatches, about
+ * 1900 samples) with margin. The DBGC wraps the ring without telling, so a
+ * command buffer with more samples than its ring holds keeps its commands but
+ * reports no results, see command_end(). */
 static constexpr uint32_t ring_samples = 4096;
 static constexpr uint32_t min_ring_records = 16384, max_ring_records = 1u << 20;
 
@@ -1506,6 +1508,20 @@ command_end(VkCommandBuffer command, tu_scope_monitor *monitor)
       TU_CALLX(cmd->device, tu_emit_cache_flush)(cmd);
       cmd->pil_draw_slots = nullptr;
       (*link)->recorded = true;
+      /* Each draw, dispatch or stage takes a begin and an end sample, plus a
+       * few for the context. Drop the results rather than let the ring wrap. */
+      const uint64_t samples = 2ull * cmd->pil_context_draw + 8;
+      for (unsigned pipe = 0; pipe < (*link)->layout.stream_count && pipe < 2; pipe++) {
+         const uint64_t per_sample = records_per_sample(*link, pipe);
+         if (samples * per_sample > (*link)->layout.streams[pipe].capacity_records) {
+            if (!(*link)->unrouted)
+               mesa_logw("PIL: command buffer with %u draws needs %llu records, its ring holds %u; "
+                         "its results are dropped",
+                         cmd->pil_context_draw, (unsigned long long)(samples * per_sample),
+                         (*link)->layout.streams[pipe].capacity_records);
+            (*link)->unrouted = true;
+         }
+      }
       return success;
    }
    /* Profiling ends here without a result; the application's commands stay valid. */
