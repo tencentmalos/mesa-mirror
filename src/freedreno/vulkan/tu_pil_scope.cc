@@ -57,6 +57,7 @@ struct scope_binding {
    tu_pil_lane_descriptor lanes[max_lanes];
    uint32_t config[config_regs];
    uint32_t batch;
+   bool unsampled_bv;
    tu_lopc_layout layout;
    bool recorded, ending, writable, writer_armed;
    unsigned preparing;
@@ -87,12 +88,24 @@ static const a830_route a830_routes[] = {
    {49, 0x2fc, 12, 171, pipe_bv, 0x7a9, 0x7c9, 0}, /* BV_SP, BV SP_VS */
 };
 static constexpr uint32_t group_alwayson = 27;
+/* KGSL BV_CP (44) .. BV_RB (56). */
+static bool
+bv_group(uint32_t group)
+{
+   return group >= 44 && group <= 56;
+}
+/* Stream ids for BV counters without a route. No record carries them: they
+ * are above every BR stream id and the BV_SP range. */
+static constexpr uint32_t unsampled_bv_stream = 200;
 
 struct pil_counter {
    uint32_t group, selector, stream;
    uint16_t trigger, select;
    uint8_t pipe, bit;
    bool leased;
+   /* A BV counter that is leased but not sampled. Data is valid only while
+    * the BV pipe stays idle, which it does without concurrent binning. */
+   bool unsampled;
 };
 struct tu_pil_state {
    std::mutex lock;
@@ -163,6 +176,26 @@ route_counter(uint32_t group, uint32_t offset, pil_counter *c)
       return true;
    }
    return false;
+}
+
+/* The BV pipe runs only the binning pass of concurrent binning. A BV counter
+ * without a route is leased so that the request is honoured, but nothing
+ * samples it; an execution in which BV ran is then dropped. */
+static bool
+unsampled_bv_counter(const tu_pil_state *state, pil_counter *c)
+{
+   if (!bv_group(c->group))
+      return false;
+   unsigned used = 0;
+   for (unsigned i = 0; i < state->counter_count; i++)
+      used += state->counters[i].unsampled;
+   if (unsampled_bv_stream + used > 255)
+      return false;
+   c->stream = unsampled_bv_stream + used;
+   c->pipe = pipe_bv;
+   c->trigger = c->select = 0;
+   c->unsampled = true;
+   return true;
 }
 
 static bool
@@ -267,7 +300,7 @@ enable_lanes_locked(tu_device *dev, uint32_t mode, uint32_t count, const uint32_
          }
          c.leased = true;
          state->counter_count++;
-         if (!route_counter(groups[i], offset, &c)) {
+         if (!route_counter(groups[i], offset, &c) && !unsampled_bv_counter(state, &c)) {
             status = {1, status.requests, TU_PIL_LANES_NO_ROUTE, mode, count, 0, groups[i], ids[i],
                       status.flags};
             mesa_logw("PIL lane %u:%u: counter register %#x has no A830 low-overhead route",
@@ -283,8 +316,11 @@ enable_lanes_locked(tu_device *dev, uint32_t mode, uint32_t count, const uint32_
    state->count = count;
    state->enabled = true;
    state->sdk = sdk;
-   mesa_logi("Turnip PIL enabled mode %u with %u lanes on %u counters", mode, count,
-             state->counter_count);
+   unsigned unsampled = 0;
+   for (unsigned i = 0; i < state->counter_count; i++)
+      unsampled += state->counters[i].unsampled;
+   mesa_logi("Turnip PIL enabled mode %u with %u lanes on %u counters (%u BV counters unsampled)",
+             mode, count, state->counter_count, unsampled);
    return success;
 }
 
@@ -1188,6 +1224,9 @@ allocate_context(tu_device *dev, vk_object_base *parent, scope_binding *item)
    item->lane_count = state_lanes(state, item->lanes);
    scope_config(state, item->config);
    item->batch = scope_batch();
+   item->unsampled_bv = false;
+   for (unsigned i = 0; i < state->counter_count; i++)
+      item->unsampled_bv |= state->counters[i].unsampled;
    uint32_t capacity[2];
    for (unsigned pipe = 0; pipe < 2; pipe++)
       capacity[pipe] = CLAMP(records_per_sample(item, pipe) * ring_samples, min_ring_records,
@@ -2078,6 +2117,16 @@ static VkResult
 execution_prefix(void *object)
 {
    auto *execution = static_cast<tu_pil_execution *>(object);
+   const auto *item = execution->recording;
+   if (execution->scoped && item->unsampled_bv) {
+      /* The end of the scope stores 1 on each pipe that executed it. */
+      const auto *words = (const uint32_t *)execution->bo->map;
+      if (words[(item->saved + 32) / 4 + pipe_bv] == 1) {
+         mesa_logw("PIL: dropping submission %u, its BV pipe ran with unsampled BV counters",
+                   execution->submit_id);
+         return VK_ERROR_FEATURE_NOT_PRESENT;
+      }
+   }
    return write_submit_prefix(execution->queue->device, execution->bo, execution->clock,
                               execution->submit_id);
 }
