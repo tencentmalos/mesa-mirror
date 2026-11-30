@@ -1288,10 +1288,41 @@ arm_context(VkCommandBuffer handle, tu_scope_monitor *monitor)
    cmd->pil_sdk_draws = false;
    cmd->pil_stages = false;
    cmd->pil_frame_delimiter = false;
-   rc = scope_context_boundary(cmd, item, false);
-   if (rc != VK_SUCCESS)
+   /* On failure command_begin cancels the recording. Nothing was emitted to
+    * the command stream, so the application's commands are unaffected. */
+   return scope_context_boundary(cmd, item, false);
+}
+
+/* Stop the scope and restore the original ambles. Only running out of memory
+ * can fail it, and then the command buffer is already in error. */
+static bool
+stop_context(tu_cmd_buffer *cmd, scope_binding *item)
+{
+   VkResult rc = scope_context_boundary(cmd, item, true);
+   cmd->pil_context_active = false;
+   if (rc != VK_SUCCESS) {
       vk_command_buffer_set_error(&cmd->vk, rc);
-   return rc;
+      return false;
+   }
+   return true;
+}
+
+/* vkEndCommandBuffer without PI 85: stop the scope, keep no result. */
+void
+tu_pil_abandon_command(tu_cmd_buffer *cmd)
+{
+   auto *state = cmd->device->pil_scope;
+   std::lock_guard<std::mutex> guard(state->lock);
+   for (auto **link = &state->bindings; *link; link = &(*link)->next) {
+      if ((*link)->kind == scope_kind::command && (*link)->target == cmd && !(*link)->recorded) {
+         mesa_logw_once("PIL: command buffer ended without PI 85, its scope result is dropped");
+         if (cmd->pil_context_active)
+            stop_context(cmd, *link);
+         erase(cmd->device, link);
+         break;
+      }
+   }
+   cmd->pil_context_active = false;
 }
 
 static uint32_t VKAPI_CALL
@@ -1308,12 +1339,9 @@ command_end(VkCommandBuffer command, tu_scope_monitor *monitor)
    const auto &draws = (*link)->draws;
    const bool valid = !draws.failed && draws.ordinal == draws.count;
    if (valid && (*link)->source && !cmd->state.pass && cmd->state.suspend_resume == SR_NONE) {
-      if (cmd->pil_context_active) {
-         VkResult rc = scope_context_boundary(cmd, *link, true);
-         if (rc != VK_SUCCESS) {
-            vk_command_buffer_set_error(&cmd->vk, rc);
-            return unavailable;
-         }
+      if (cmd->pil_context_active && !stop_context(cmd, *link)) {
+         erase(cmd->device, link);
+         return unavailable;
       }
       cmd->pil_context_active = false;
       /* Make producer writes available to the command processor copy after
@@ -1328,8 +1356,9 @@ command_end(VkCommandBuffer command, tu_scope_monitor *monitor)
       (*link)->recorded = true;
       return success;
    }
-   if (cmd->pil_context_bo)
-      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_INITIALIZATION_FAILED);
+   /* Profiling ends here without a result; the application's commands stay valid. */
+   if (cmd->pil_context_active)
+      stop_context(cmd, *link);
    const bool missing_barrier = (*link)->source != nullptr;
    erase(cmd->device, link);
    return valid && !missing_barrier ? success : unavailable;
@@ -2240,14 +2269,17 @@ tu_pil_prepare_execution(tu_queue *queue, tu_cmd_buffer *cmd,
    if (rc == VK_SUCCESS) {
       auto *cs = &execution->cs;
       tu_cs_begin(cs);
-      rc = tu_cs_reserve_space(cs, item->writer_armed ? 31 : 9);
+      const bool threads = dev->physical_device->info->chip >= 7;
+      rc = tu_cs_reserve_space(cs, item->writer_armed ? 48 : 24);
       if (rc == VK_SUCCESS) {
+         /* With concurrent binning the BV pipe writes its own stream and can
+          * still be running when BR reaches this point. Let both pipes land
+          * their writes, then make BR wait for BV before it copies. The
+          * command buffer starts in BOTH (tu_init_hw); restore that after. */
+         if (threads)
+            tu7_thread_control(cs, CP_SET_THREAD_BOTH);
          tu_cs_emit_wfi(cs);
          tu_cs_emit_pkt7(cs, CP_WAIT_MEM_WRITES, 0);
-         tu_cs_emit_pkt7(cs, CP_MEMCPY, 5);
-         tu_cs_emit(cs, item->size / 4);
-         tu_cs_emit_qw(cs, item->source_iova);
-         tu_cs_emit_qw(cs, execution->bo->iova);
          if (item->writer_armed) {
             const uint64_t obs = execution->bo->iova + execution->observation_offset;
             const uint32_t pipe_bits[] = {CP_COND_REG_EXEC_0_BR, CP_COND_REG_EXEC_0_BV};
@@ -2261,8 +2293,21 @@ tu_pil_prepare_execution(tu_queue *queue, tu_cmd_buffer *cmd,
                tu_cs_emit(cs, 1);
                tu_cond_exec_end(cs);
             }
+            tu_cs_emit_pkt7(cs, CP_WAIT_MEM_WRITES, 0);
          }
+         if (threads) {
+            tu_cs_emit_pkt7(cs, CP_THREAD_CONTROL, 1);
+            tu_cs_emit(cs, CP_THREAD_CONTROL_0_THREAD(CP_SET_THREAD_BR) |
+                           CP_THREAD_CONTROL_0_SYNC_THREADS);
+            tu_cs_emit_wfi(cs);
+         }
+         tu_cs_emit_pkt7(cs, CP_MEMCPY, 5);
+         tu_cs_emit(cs, item->size / 4);
+         tu_cs_emit_qw(cs, item->source_iova);
+         tu_cs_emit_qw(cs, execution->bo->iova);
          tu_cs_emit_pkt7(cs, CP_WAIT_MEM_WRITES, 0);
+         if (threads)
+            tu7_thread_control(cs, CP_SET_THREAD_BOTH);
          tu_cs_end(cs);
          rc = tu_cs_get_status(cs);
       }

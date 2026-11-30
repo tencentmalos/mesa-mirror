@@ -5637,7 +5637,7 @@ tu_EndCommandBuffer(VkCommandBuffer commandBuffer)
    }
 
    if (cmd_buffer->pil_context_active)
-      return vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_INITIALIZATION_FAILED);
+      tu_pil_abandon_command(cmd_buffer);
 
    /* We currently flush CCU at the end of the command buffer, like
     * what the blob does. There's implicit synchronization around every

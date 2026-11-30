@@ -27,6 +27,7 @@ void tu_pil_surface(tu_cmd_buffer *cmd, tu_cs *cs, bool gmem, bool hw_binning,
                     uint32_t tiles, VkExtent2D tile_size);
 void tu_pil_draw_boundary(tu_cmd_buffer *cmd, bool end);
 void tu_pil_cancel_command(tu_cmd_buffer *cmd);
+void tu_pil_abandon_command(tu_cmd_buffer *cmd);
 PFN_vkVoidFunction tu_pil_scope_function(uint32_t id, bool diagnostic);
 #endif
 

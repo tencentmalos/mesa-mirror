@@ -503,9 +503,11 @@ queue_submit(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
             *cmd_buffer->pil_queue_submit_id = device->submit_count;
          }
          tu_cs *postamble = nullptr;
-         result = tu_pil_prepare_execution(queue, cmd_buffer, &pil_executions, &postamble);
-         if (result != VK_SUCCESS)
-            goto out;
+         /* Profiling must not fail the application's submission. */
+         if (tu_pil_prepare_execution(queue, cmd_buffer, &pil_executions, &postamble) != VK_SUCCESS) {
+            mesa_logw_once("PIL: no result for a submitted command buffer, could not prepare its copy");
+            postamble = nullptr;
+         }
          if (postamble)
             submit_add_entries(device, submit, &dump_cmds, postamble->entries, postamble->entry_count);
       }
