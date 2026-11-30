@@ -745,6 +745,8 @@ struct tu_cmd_buffer
    uint32_t *pil_queue_submit_id;
    struct tu_bo *pil_queue_clock; /* owned by the enclosing queue monitor */
    uint32_t pil_context_draw;
+   /* Byte offsets of the BR and BV record rings in pil_context_bo. */
+   uint32_t pil_ring_offset[2];
    // The QCOM layer numbers draws, dispatches and explicit clears together.
    void pil_count_non_draw()
    {

@@ -2198,43 +2198,17 @@ kgsl_pil_queue_power_vote(struct tu_queue *queue, bool fixed)
    return 0;
 }
 
+/* Lease one countable for a PIL scope. The KGSL counter register that holds
+ * it identifies the A830 LOPC stream; tu_pil_scope.cc maps it. A NULL offset
+ * releases the reference. */
 static int
-kgsl_pil_counter_lease(struct tu_device *dev, uint32_t group, uint32_t counter, uint32_t *stream_id)
+kgsl_pil_counter_lease(struct tu_device *dev, uint32_t group, uint32_t counter, uint32_t *offset)
 {
-   const bool vertex = (group == KGSL_PERFCOUNTER_GROUP_SP || group == KGSL_PERFCOUNTER_GROUP_BV_SP) &&
-                       (counter == A8XX_PERF_SP_VS_STAGE_EFU_INSTRUCTIONS ||
-                        counter == A8XX_PERF_SP_VS_STAGE_FULL_ALU_INSTRUCTIONS);
-   const bool cp = group == KGSL_PERFCOUNTER_GROUP_CP && counter == 1;
-   const bool clock = group == KGSL_PERFCOUNTER_GROUP_ALWAYSON && counter == 0;
-   if (!vertex && !cp && !clock)
-      return -EINVAL;
-   if (stream_id) {
+   if (offset) {
       kgsl_perfcounter_get get = {.groupid = group, .countable = counter};
       if (safe_ioctl(dev->fd, IOCTL_KGSL_PERFCOUNTER_GET, &get) < 0)
          return -errno;
-      *stream_id = UINT32_MAX;
-      if (dev->physical_device->dev_id.chip_id == 0x44050000) {
-         // A830 v33 descriptor mapping. Use the slot selected by the kernel.
-         // These are identifiers in a LOPC stream, independent of request order.
-         if (cp || clock) {
-            // A830 table for the running hardware. The clock is in dedicated
-            // timestamp packets; its descriptor is zero outside mapped ranges.
-            if (cp && get.offset >= REG_A8XX_RBBM_PERFCTR_CP(0) &&
-                get.offset <= REG_A8XX_RBBM_PERFCTR_CP(13) &&
-                !((get.offset - REG_A8XX_RBBM_PERFCTR_CP(0)) & 1))
-               *stream_id = (get.offset - REG_A8XX_RBBM_PERFCTR_CP(0)) / 2;
-            if (clock && (get.offset == 974 || get.offset == 2279))
-               *stream_id = get.offset == 974 ? 155u : 0u;
-            mesa_logi("PIL auxiliary counter group %u selector %u offset %u stream %u",
-                           group, counter, get.offset, *stream_id);
-            return 0;
-         }
-         const bool sp = group == KGSL_PERFCOUNTER_GROUP_SP;
-         const unsigned first = sp ? REG_A8XX_RBBM_PERFCTR_SP(0) : REG_A8XX_RBBM_PERFCTR2_SP(0);
-         const unsigned last = sp ? REG_A8XX_RBBM_PERFCTR_SP(23) : REG_A8XX_RBBM_PERFCTR2_SP(11);
-         if (get.offset >= first && get.offset <= last && (get.offset - first) % 2 == 0)
-            *stream_id = (sp ? 95u : 171u) + (get.offset - first) / 2;
-      }
+      *offset = get.offset;
       return 0;
    }
    kgsl_perfcounter_put put = {.groupid = group, .countable = counter};

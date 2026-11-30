@@ -26,10 +26,11 @@ enum : uint32_t {
    a830_sample = 1u << 28, a830_marker = 3u << 28,
    a830_drain = 6u << 28, a830_save_cursor = 8u << 28,
 };
-static constexpr uint32_t context_capacity = 16384;
 static constexpr uint32_t context_header = 256;
-static constexpr uint32_t context_size = context_header + 2 * context_capacity * 16;
-static constexpr uint32_t saved_offset = context_size;
+/* LOPC records carry an 8-bit stream id. */
+static constexpr unsigned max_lanes = 256;
+/* DBGC configuration registers 0x700..0x7df. */
+static constexpr unsigned config_regs = 0xe0;
 struct tu_pil_draw_slots {
    VkBuffer buffer;
    VkDeviceSize offset;
@@ -50,27 +51,60 @@ struct scope_binding {
    tu_bo *source;
    uint64_t source_iova;
    size_t size;
-   tu_pil_lane_descriptor lanes[6];
+   /* Context-save words follow the two record rings. */
+   size_t saved;
+   uint32_t lane_count;
+   tu_pil_lane_descriptor lanes[max_lanes];
+   uint32_t config[config_regs];
+   uint32_t batch;
    tu_lopc_layout layout;
    bool recorded, ending, writable, writer_armed;
    unsigned preparing;
-   uint32_t sp_mask, bv_mask, cp_mask;
    tu_queue *last_queue;
    uint32_t last_timestamp;
 };
-/* A830 vertex lanes and the two clock lanes shared by both public trace modes. */
-static const struct { uint32_t group, selector; } vertex_lanes[] = {
-   {10, 34}, {10, 35}, {49, 34}, {49, 35}, {0, 1}, {27, 0},
+
+enum : uint8_t { pipe_br = 0, pipe_bv = 1 };
+
+/* How the A830 DBGC samples one KGSL counter block in low-overhead mode.
+ * A counter register has a fixed LOPC stream id; on BR it is the index of
+ * the 64-bit register in the RBBM_PERFCTR file, (offset - 0x1b0) / 2. The
+ * DBGC writes a record for it at each sample when the trigger of the cluster
+ * that owns its select bit is set. Only routes observed on Odin3 are listed;
+ * lanes in other blocks are rejected. */
+struct a830_route {
+   uint32_t group;        /* KGSL perfcounter group */
+   uint16_t first, slots; /* counter register of slot 0, number of slots */
+   uint16_t stream;       /* stream id of slot 0 */
+   uint8_t pipe;
+   uint16_t trigger;      /* cluster trigger register */
+   uint16_t select;       /* select word holding slot 0 */
+   uint8_t bit;           /* select bit of slot 0 */
+};
+static const a830_route a830_routes[] = {
+   {0,  0x1b0, 14, 0,   pipe_br, 0x701, 0x710, 0}, /* CP, FE_US */
+   {10, 0x26e, 24, 95,  pipe_br, 0x7a2, 0x7b1, 0}, /* SP, SP_VS */
+   {49, 0x2fc, 12, 171, pipe_bv, 0x7a9, 0x7c9, 0}, /* BV_SP, BV SP_VS */
+};
+static constexpr uint32_t group_alwayson = 27;
+
+struct pil_counter {
+   uint32_t group, selector, stream;
+   uint16_t trigger, select;
+   uint8_t pipe, bit;
+   bool leased;
 };
 struct tu_pil_state {
    std::mutex lock;
    bool enabled = false;
    bool sdk = false;
-   unsigned leases = 0;
-   unsigned count = 0;
    unsigned recordings = 0;
-   uint32_t request_order[ARRAY_SIZE(vertex_lanes)];
-   uint32_t stream_ids[ARRAY_SIZE(vertex_lanes)];
+   /* Requested lanes in order; duplicates share a counter. */
+   unsigned count = 0;
+   uint32_t groups[max_lanes], selectors[max_lanes];
+   uint16_t lane_counter[max_lanes];
+   unsigned counter_count = 0;
+   pil_counter counters[max_lanes];
    scope_binding *bindings = nullptr;
 };
 
@@ -85,14 +119,58 @@ static bool
 release_leases(tu_device *dev)
 {
    auto *state = dev->pil_scope;
-   for (int i = ARRAY_SIZE(vertex_lanes) - 1; i >= 0; i--) {
-      if (!(state->leases & (1u << i)))
+   bool released = true;
+   for (int i = state->counter_count - 1; i >= 0; i--) {
+      auto &c = state->counters[i];
+      if (!c.leased)
          continue;
-      const auto &lane = vertex_lanes[i];
-      if (!dev->instance->knl->pil_counter_lease(dev, lane.group, lane.selector, nullptr))
-         state->leases &= ~(1u << i);
+      if (!dev->instance->knl->pil_counter_lease(dev, c.group, c.selector, nullptr))
+         c.leased = false;
+      else
+         released = false;
    }
-   return !state->leases;
+   if (released)
+      state->counter_count = 0;
+   return released;
+}
+
+/* Map a leased counter register to its A830 low-overhead route. */
+static bool
+route_counter(uint32_t group, uint32_t offset, pil_counter *c)
+{
+   c->trigger = c->select = 0;
+   c->bit = 0;
+   c->pipe = pipe_br;
+   if (group == group_alwayson) {
+      /* The clock is carried by the timestamp records, not by a select bit.
+       * Its descriptor is zero outside the always-on register range. */
+      if (offset != 974 && offset != 2279)
+         return false;
+      c->stream = offset == 974 ? 155u : 0u;
+      return true;
+   }
+   for (const auto &r : a830_routes) {
+      if (r.group != group || offset < r.first || offset >= r.first + 2u * r.slots ||
+          ((offset - r.first) & 1))
+         continue;
+      const unsigned slot = (offset - r.first) / 2;
+      c->stream = r.stream + slot;
+      c->pipe = r.pipe;
+      c->trigger = r.trigger;
+      c->select = r.select + (r.bit + slot) / 32;
+      c->bit = (r.bit + slot) % 32;
+      return true;
+   }
+   return false;
+}
+
+static bool
+same_request(const tu_pil_state *state, bool sdk, uint32_t count, const uint32_t *groups,
+             const uint32_t *ids)
+{
+   return state->sdk == sdk && state->count == count &&
+          !memcmp(state->groups, groups, count * sizeof(groups[0])) &&
+          !memcmp(state->selectors, ids, count * sizeof(ids[0]));
 }
 
 static uint32_t VKAPI_CALL
@@ -105,56 +183,91 @@ enable_lanes(VkDevice device, uint32_t mode, uint32_t count, const uint32_t *gro
    if (sdk && (dev->physical_device->dev_id.chip_id != 0x44050000 ||
                !dev->physical_device->has_preemption))
       return unavailable;
-   const bool stages = sdk && mode == 1 && count == 2;
-   const bool draws = mode == 5 && (count == 4 || (sdk && count == ARRAY_SIZE(vertex_lanes)));
-   if (!dev->pil_scope || (!stages && !draws))
+   if (!dev->pil_scope || count > max_lanes || (mode != 5 && !(sdk && mode == 1)))
       return unavailable;
-   unsigned mask = 0;
-   uint32_t order[ARRAY_SIZE(vertex_lanes)] = {};
-   for (uint32_t i = 0; i < count; i++) {
-      for (unsigned j = 0; j < ARRAY_SIZE(vertex_lanes); j++) {
-         if (groups[i] == vertex_lanes[j].group && ids[i] == vertex_lanes[j].selector) {
-            mask |= 1u << j;
-            order[i] = j;
-         }
+   /* The stage trace samples only the CP and always-on clocks. */
+   if (mode == 1) {
+      bool cp = false, clock = false;
+      for (uint32_t i = 0; i < count; i++) {
+         cp |= groups[i] == 0 && ids[i] == 1;
+         clock |= groups[i] == group_alwayson && ids[i] == 0;
       }
+      if (count != 2 || !cp || !clock)
+         return unavailable;
    }
-   if (mask != (stages ? 0x30u : (1u << count) - 1))
-      return unavailable;
 
    auto *state = dev->pil_scope;
    std::lock_guard<std::mutex> guard(state->lock);
    if (state->enabled || state->recordings) {
-      if (state->sdk != sdk || state->count != count ||
-          (sdk && memcmp(state->request_order, order, count * sizeof(order[0]))))
+      /* Recorded command buffers reference the leased counters. */
+      if (!same_request(state, sdk, count, groups, ids)) {
+         mesa_logw("PIL: a different set of %u lanes is requested while %u recordings still hold "
+                   "the current %u", count, state->recordings, state->count);
          return unavailable;
+      }
       state->enabled = true;
       return success;
    }
-   if (state->leases && !release_leases(dev))
+   if (!release_leases(dev))
       return unavailable;
-   for (unsigned i = 0; i < ARRAY_SIZE(vertex_lanes); i++) {
-      if (!(mask & (1u << i)))
-         continue;
-      const auto &lane = vertex_lanes[i];
-      if (dev->instance->knl->pil_counter_lease(dev, lane.group, lane.selector,
-                                               &state->stream_ids[i])) {
-         mesa_logw("PIL could not reserve group %u selector %u", lane.group, lane.selector);
-         release_leases(dev);
-         return unavailable;
+   for (uint32_t i = 0; i < count; i++) {
+      unsigned j = 0;
+      while (j < state->counter_count &&
+             (state->counters[j].group != groups[i] || state->counters[j].selector != ids[i]))
+         j++;
+      if (j == state->counter_count) {
+         auto &c = state->counters[state->counter_count];
+         c = {groups[i], ids[i]};
+         uint32_t offset = 0;
+         int err = dev->instance->knl->pil_counter_lease(dev, groups[i], ids[i], &offset);
+         if (err) {
+            mesa_logw("PIL lane %u:%u: no free KGSL counter (%d)", groups[i], ids[i], err);
+            release_leases(dev);
+            return unavailable;
+         }
+         c.leased = true;
+         state->counter_count++;
+         if (!route_counter(groups[i], offset, &c)) {
+            mesa_logw("PIL lane %u:%u: counter register %#x has no A830 low-overhead route",
+                      groups[i], ids[i], offset);
+            release_leases(dev);
+            return unavailable;
+         }
       }
-      state->leases |= 1u << i;
-      if (sdk && state->stream_ids[i] == UINT32_MAX) {
-         release_leases(dev);
-         return unavailable;
-      }
+      state->lane_counter[i] = j;
    }
+   memcpy(state->groups, groups, count * sizeof(groups[0]));
+   memcpy(state->selectors, ids, count * sizeof(ids[0]));
+   state->count = count;
    state->enabled = true;
    state->sdk = sdk;
-   state->count = count;
-   memcpy(state->request_order, order, count * sizeof(order[0]));
-   mesa_logi("Turnip PIL enabled mode %u with %u counter leases", mode, count);
+   mesa_logi("Turnip PIL enabled mode %u with %u lanes on %u counters", mode, count,
+             state->counter_count);
    return success;
+}
+
+/* DBGC trigger and select register values for the leased counters. */
+static void
+scope_config(const tu_pil_state *state, uint32_t *config)
+{
+   memset(config, 0, config_regs * sizeof(config[0]));
+   for (unsigned i = 0; i < state->counter_count; i++) {
+      const auto &c = state->counters[i];
+      if (!c.select)
+         continue;
+      config[c.trigger - 0x700] = 1;
+      config[c.select - 0x700] |= 1u << c.bit;
+   }
+}
+
+/* Lane descriptors in request order. */
+static uint32_t
+state_lanes(const tu_pil_state *state, tu_pil_lane_descriptor *lanes)
+{
+   for (unsigned i = 0; i < state->count; i++)
+      lanes[i] = {state->groups[i], state->selectors[i],
+                  state->counters[state->lane_counter[i]].stream};
+   return state->count;
 }
 
 template <bool sdk>
@@ -226,17 +339,13 @@ counter_layout(VkDevice handle, uint32_t *count, tu_pil_lane_descriptor *lanes)
    *count = 0;
    if (!state->enabled)
       return VK_NOT_READY;
-   for (unsigned i = 0; i < state->count; ++i)
-      if (state->stream_ids[state->sdk ? state->request_order[i] : i] == UINT32_MAX)
-         return VK_ERROR_FEATURE_NOT_PRESENT;
 
    const uint32_t total = state->count;
    *count = lanes ? MIN2(capacity, total) : total;
    if (lanes) {
-      for (uint32_t i = 0; i < *count; i++) {
-         const auto j = state->sdk ? state->request_order[i] : i;
-         lanes[i] = {vertex_lanes[j].group, vertex_lanes[j].selector, state->stream_ids[j]};
-      }
+      tu_pil_lane_descriptor all[max_lanes];
+      state_lanes(state, all);
+      memcpy(lanes, all, *count * sizeof(lanes[0]));
       if (*count < total)
          return VK_INCOMPLETE;
    }
@@ -277,7 +386,7 @@ tu_pil_prepare_lopc(VkDevice device, tu_scope_monitor *monitor, const tu_scope_s
 {
    if (!streams || streams->lanes || streams->lane_count || !tu_scope_monitor_uses_device(monitor, device))
       return nullptr;
-   tu_pil_lane_descriptor lanes[ARRAY_SIZE(vertex_lanes)];
+   tu_pil_lane_descriptor lanes[max_lanes];
    uint32_t count = ARRAY_SIZE(lanes);
    if (counter_layout(device, &count, lanes) != VK_SUCCESS)
       return nullptr;
@@ -753,11 +862,47 @@ sel_override_value(unsigned reg)
    return value;
 }
 
+/* Pipe whose stream a DBGC select word feeds, -1 if it is not a select word. */
+static int
+pil_select_pipe(unsigned reg)
+{
+   if ((reg >= 0x710 && reg <= 0x716) || reg == 0x720 || reg == 0x721 ||
+       (reg >= 0x7ad && reg <= 0x7c3))
+      return pipe_br;
+   if ((reg >= 0x722 && reg <= 0x724) || (reg >= 0x730 && reg <= 0x732) || reg == 0x740 ||
+       (reg >= 0x7c5 && reg <= 0x7d3))
+      return pipe_bv;
+   return -1;
+}
+
+/* Scoping start command for a producer batch size. */
+static uint32_t
+scope_start(uint32_t batch)
+{
+   return (batch << 8) | 0x10;
+}
+
+/* The A830 producer uses 64 entries per batch for the four vertex lanes.
+ * TU_PIL_BATCH overrides it for experiments. */
+static uint32_t
+scope_batch(void)
+{
+   static uint32_t batch = 0;
+   static std::once_flag once;
+   std::call_once(once, [] {
+      const char *env = os_get_option("TU_PIL_BATCH");
+      batch = env && *env ? CLAMP(strtoul(env, nullptr, 0), 1ul, 4095ul) : 64;
+      if (batch != 64)
+         mesa_logi("PIL scope batch %u", batch);
+   });
+   return batch;
+}
+
 static void
 emit_vertex_config(tu_cs *cs, const scope_binding *item)
 {
-   /* Only the two VS clusters contribute to VERTEX_INSTRUCTIONS. Reset
-    * the other cluster triggers even if the preceding scope used them. */
+   /* Write every trigger and select word: reset the clusters that the
+    * preceding scope used but this one does not. */
    struct register_range { uint16_t first, last; };
    static constexpr register_range ranges[] = {
       {0x701, 0x704}, {0x708, 0x70a}, {0x710, 0x716},
@@ -766,20 +911,7 @@ emit_vertex_config(tu_cs *cs, const scope_binding *item)
    for (const auto &range : ranges) {
       tu_cs_emit_pkt4(cs, range.first, range.last - range.first + 1);
       for (unsigned reg = range.first; reg <= range.last; reg++) {
-         uint32_t value = 0;
-         if (reg == DBGC_CFG_PERF_TRIG_CLUSTER_SP_VS(A8XX).reg ||
-             reg == DBGC_CFG_BV_PERF_TRIG_CLUSTER_SP_VS(A8XX).reg)
-            value = 1;
-         else if (reg == DBGC_CFG_PERF_COUNTER_SEL_SP_VS(A8XX).reg)
-            value = item->sp_mask;
-         else if (reg == DBGC_CFG_BV_PERF_COUNTER_SEL_SP_VS(A8XX).reg)
-            value = item->bv_mask;
-         if (reg == 0x701 && item->cp_mask)
-            value |= 1;
-         else if (reg == 0x710)
-            value |= item->cp_mask;
-         value |= sel_override_value(reg);
-         tu_cs_emit(cs, value);
+         tu_cs_emit(cs, item->config[reg - 0x700] | sel_override_value(reg));
       }
    }
    // The two header words are consumed before the list of user register pairs.
@@ -790,7 +922,7 @@ emit_vertex_config(tu_cs *cs, const scope_binding *item)
    tu_cs_emit_qw(cs, 0);
    for (unsigned reg : unselected) {
       tu_cs_emit(cs, reg);
-      tu_cs_emit(cs, sel_override_value(reg));
+      tu_cs_emit(cs, item->config[reg - 0x700] | sel_override_value(reg));
    }
    /* SDK mode-5 options 0xd5/0xd7 both request bit 6. The provider
     * includes that bit in both timestamp-trigger selections. */
@@ -799,10 +931,9 @@ emit_vertex_config(tu_cs *cs, const scope_binding *item)
    scope_reg(cs, 0x7a0, a830_vertex_scope_config);
    scope_reg(cs, 0x700, a830_vertex_scope_config);
 
-   /* The A830 producer uses 64 entries per batch for four leased lanes.
-    * Rewriting the start command while active would reset the producer. */
-   constexpr uint32_t batch = 64;
-   constexpr uint32_t start = (batch << 8) | 0x10;
+   /* Rewriting the start command while active would reset the producer. */
+   const uint32_t batch = item->batch;
+   const uint32_t start = scope_start(batch);
    tu_cs_emit_pkt7(cs, CP_COND_REG_EXEC, 3);
    tu_cs_emit(cs, CP_COND_REG_EXEC_0_MODE(REG_COMPARE_IMM) | 0x7d5);
    tu_cs_emit(cs, start);
@@ -863,16 +994,16 @@ make_scope_ambles(tu_cmd_buffer *cmd, scope_binding *item, tu_cs_entry (&entries
             tu_cs_emit_array(&sub, (const uint32_t *)((const uint8_t *)base.bo->map + base.offset),
                              base.size / 4);
          if (away)
-            stop_vertex_scope(&sub, item->source_iova + saved_offset + 4 * pipe, false);
+            stop_vertex_scope(&sub, item->source_iova + item->saved + 4 * pipe, false);
          else {
             bind_vertex_stream(&sub, item, pipe, true);
             tu_cs_emit_wfi(&sub);
             tu_cs_emit_pkt7(&sub, CP_WAIT_FOR_ME, 0);
             emit_vertex_config(&sub, item);
-            scope_cursor(&sub, true, item->source_iova + saved_offset + 4 * pipe);
+            scope_cursor(&sub, true, item->source_iova + item->saved + 4 * pipe);
             scope_marker(&sub, 0x70002, 1);
          }
-         store_word(&sub, item->source_iova + saved_offset + 16 + 4 * (2 * pipe + away), 1);
+         store_word(&sub, item->source_iova + item->saved + 16 + 4 * (2 * pipe + away), 1);
          entries[pipe][away] = tu_cs_end_sub_stream(&cmd->sub_cs, &sub);
       }
    }
@@ -909,9 +1040,9 @@ scope_context_boundary(tu_cmd_buffer *cmd, scope_binding *item, bool end,
       // so a later execution cannot reuse an earlier valid cursor or witness.
       for (unsigned pipe = 0; pipe < 2; pipe++) {
          store_word(cs, item->source_iova + item->layout.streams[pipe].status_offset + 8, 0);
-         store_word(cs, item->source_iova + saved_offset + 32 + 4 * pipe, 0);
+         store_word(cs, item->source_iova + item->saved + 32 + 4 * pipe, 0);
          for (unsigned kind = 0; kind < 2; kind++)
-            store_word(cs, item->source_iova + saved_offset + 16 + 4 * (2 * pipe + kind), 0);
+            store_word(cs, item->source_iova + item->saved + 16 + 4 * (2 * pipe + kind), 0);
       }
       tu_cs_emit_pkt7(cs, CP_WAIT_MEM_WRITES, 0);
    }
@@ -923,7 +1054,7 @@ scope_context_boundary(tu_cmd_buffer *cmd, scope_binding *item, bool end,
    else
       tu7_thread_control(cs, CP_SET_THREAD_BOTH);
    for (unsigned pipe = 0; pipe < 2; pipe++) {
-      const uint64_t saved = item->source_iova + saved_offset + 4 * pipe;
+      const uint64_t saved = item->source_iova + item->saved + 4 * pipe;
       const uint64_t final = item->source_iova + item->layout.streams[pipe].status_offset + 8;
       tu_cond_exec_start(cs, CP_COND_REG_EXEC_0_MODE(THREAD_MODE) |
                          (pipe ? CP_COND_REG_EXEC_0_BV : CP_COND_REG_EXEC_0_BR));
@@ -937,7 +1068,7 @@ scope_context_boundary(tu_cmd_buffer *cmd, scope_binding *item, bool end,
          if (item->kind == scope_kind::command && cmd->device->pil_scope->sdk)
             command_identity(cs, cmd, true);
          stop_vertex_scope(cs, final, true, item->kind == scope_kind::command && !cmd->device->pil_scope->sdk);
-         store_word(cs, item->source_iova + saved_offset + 32 + 4 * pipe, 1);
+         store_word(cs, item->source_iova + item->saved + 32 + 4 * pipe, 1);
       }
       for (unsigned away = 0; away < 2; away++)
          set_user_amble(cs, end ? original_amble(cmd, away) : entries[pipe][away], away);
@@ -965,8 +1096,8 @@ scope_context_boundary(tu_cmd_buffer *cmd, scope_binding *item, bool end,
          const uint64_t data = item->source_iova + item->layout.streams[pipe].payload_offset;
          match_config(cs, base, uint32_t(data), check);
          match_config(cs, base + 1, uint32_t(data >> 32), check + 4);
-         match_config(cs, pipe ? 0x7c9 : 0x7b1, pipe ? item->bv_mask : item->sp_mask, check + 8);
-         match_config(cs, 0x7d5, 0x4010, check + 12);
+         match_config(cs, pipe ? 0x7c9 : 0x7b1, item->config[pipe ? 0xc9 : 0xb1], check + 8);
+         match_config(cs, 0x7d5, scope_start(item->batch), check + 12);
          match_config(cs, 0x7a0, a830_vertex_scope_config, check + 16);
          tu_cond_exec_end(cs);
       }
@@ -975,32 +1106,40 @@ scope_context_boundary(tu_cmd_buffer *cmd, scope_binding *item, bool end,
    return tu_cs_get_status(cs);
 }
 
+/* Records per pipe in a command-local ring. A sample writes one record per
+ * selected counter of the pipe plus its marker and two timestamps. Size for
+ * the largest command buffers seen (about 2000 samples) with margin; a
+ * command buffer that may exceed it is rejected at its end. */
+static constexpr uint32_t ring_samples = 4096;
+static constexpr uint32_t min_ring_records = 16384, max_ring_records = 1u << 20;
+
+static uint32_t
+records_per_sample(const scope_binding *item, unsigned pipe)
+{
+   uint32_t selected = 0;
+   for (unsigned reg = 0; reg < config_regs; reg++)
+      if (pil_select_pipe(0x700 + reg) == (int)pipe)
+         selected += util_bitcount(item->config[reg]);
+   return selected + 3;
+}
+
 static VkResult
 allocate_context(tu_device *dev, vk_object_base *parent, scope_binding *item)
 {
    auto *state = dev->pil_scope;
-   for (unsigned i = 0; i < state->count; ++i) {
-      const unsigned j = state->sdk ? state->request_order[i] : i;
-      const auto &lane = vertex_lanes[j];
-      const unsigned stream = state->stream_ids[j];
-      if (stream == UINT32_MAX)
-         return VK_ERROR_FEATURE_NOT_PRESENT;
-      item->lanes[i] = {lane.group, lane.selector, stream};
-      if (lane.group == 0) {
-         if (stream >= 14)
-            return VK_ERROR_FEATURE_NOT_PRESENT;
-         item->cp_mask = 1u << stream;
-      } else if (lane.group == 10 || lane.group == 49) {
-         const bool bv = lane.group == 49;
-         const unsigned slot = stream - (bv ? 171 : 95);
-         if (slot >= (bv ? 12u : 24u))
-            return VK_ERROR_FEATURE_NOT_PRESENT;
-         (bv ? item->bv_mask : item->sp_mask) |= 1u << slot;
-      }
-   }
+   item->lane_count = state_lanes(state, item->lanes);
+   scope_config(state, item->config);
+   item->batch = scope_batch();
+   uint32_t capacity[2];
+   for (unsigned pipe = 0; pipe < 2; pipe++)
+      capacity[pipe] = CLAMP(records_per_sample(item, pipe) * ring_samples, min_ring_records,
+                             max_ring_records);
+   const size_t bv_payload = context_header + size_t(capacity[0]) * 16;
+   item->saved = bv_payload + size_t(capacity[1]) * 16;
+   const size_t size = item->saved + 64;
    tu_bo *bo = nullptr;
-   VkResult rc = tu_bo_init_new(dev, parent, &bo, context_size + 64,
-                                TU_BO_ALLOC_INTERNAL_RESOURCE, "PIL scope context");
+   VkResult rc = tu_bo_init_new(dev, parent, &bo, size, TU_BO_ALLOC_INTERNAL_RESOURCE,
+                                "PIL scope context");
    if (rc != VK_SUCCESS)
       return rc;
    rc = tu_bo_map(dev, bo, nullptr);
@@ -1008,12 +1147,14 @@ allocate_context(tu_device *dev, vk_object_base *parent, scope_binding *item)
       tu_bo_finish(dev, bo);
       return rc;
    }
-   memset(bo->map, 0, context_size + 64);
-   tu_bo_sync_cache(dev, bo, 0, context_size + 64, TU_MEM_SYNC_CACHE_TO_GPU);
-   item->layout = {0, 2, {{96, context_header, context_capacity},
-                           {112, context_header + context_capacity * 16, context_capacity}},
-                   state->count, item->lanes};
-   item->size = context_size + 64;
+   /* The GPU writes the rings; only the control words need a known state. */
+   memset(bo->map, 0, context_header);
+   memset((uint8_t *)bo->map + item->saved, 0, 64);
+   tu_bo_sync_cache(dev, bo, 0, context_header, TU_MEM_SYNC_CACHE_TO_GPU);
+   tu_bo_sync_cache(dev, bo, item->saved, 64, TU_MEM_SYNC_CACHE_TO_GPU);
+   item->layout = {0, 2, {{96, context_header, capacity[0]}, {112, bv_payload, capacity[1]}},
+                   item->lane_count, item->lanes};
+   item->size = size;
    item->source = bo;
    item->source_iova = bo->iova;
    return VK_SUCCESS;
@@ -1042,6 +1183,8 @@ arm_context(VkCommandBuffer handle, tu_scope_monitor *monitor)
       return rc;
    tu_bo *bo = tu_bo_get_ref(item->source);
    cmd->pil_context_bo = bo;
+   for (unsigned pipe = 0; pipe < 2; pipe++)
+      cmd->pil_ring_offset[pipe] = item->layout.streams[pipe].payload_offset;
    ++state->recordings;
    cmd->pil_context_active = true;
    cmd->pil_context_draw = 0;
@@ -1546,7 +1689,7 @@ tu_pil_draw_boundary(tu_cmd_buffer *cmd, bool end)
                tu_cond_exec_start(cs, CP_COND_REG_EXEC_0_MODE(THREAD_MODE) |
                                   (pipe ? CP_COND_REG_EXEC_0_BV : CP_COND_REG_EXEC_0_BR));
                const uint64_t check = cmd->pil_context_bo->iova + 192 + 16 * (2 * phase + pipe);
-               const uint64_t data = cmd->pil_context_bo->iova + context_header + pipe * context_capacity * 16;
+               const uint64_t data = cmd->pil_context_bo->iova + cmd->pil_ring_offset[pipe];
                match_config(cs, pipe ? 0x747 : 0x744, uint32_t(data), check);
                match_config(cs, 0x7d5, 0x4010, check + 4);
                store_word(cs, check + 8, 1);
@@ -1759,15 +1902,13 @@ bind_streams(VkCommandBuffer handle, tu_scope_monitor *monitor, VkBuffer buffer,
    if (!state->enabled || !item || item->target != cmd || item->source || item->recorded)
       return VK_ERROR_INITIALIZATION_FAILED;
    tu_lopc_layout layout = *streams;
+   item->lane_count = state_lanes(state, item->lanes);
+   scope_config(state, item->config);
+   item->batch = scope_batch();
    layout.lanes = item->lanes;
-   layout.lane_count = state->count;
+   layout.lane_count = item->lane_count;
    if (!tu_scope_lopc_layout_fits(&layout, size))
       return VK_ERROR_INITIALIZATION_FAILED;
-   for (unsigned i = 0; i < layout.lane_count; ++i) {
-      if (state->stream_ids[i] == UINT32_MAX)
-         return VK_ERROR_FEATURE_NOT_PRESENT;
-      item->lanes[i] = {vertex_lanes[i].group, vertex_lanes[i].selector, state->stream_ids[i]};
-   }
    item->layout = layout;
    item->source = tu_bo_get_ref(src->bo);
    item->source_iova = vk_buffer_address(&src->vk, offset);
@@ -1821,14 +1962,8 @@ encode_writer(const scope_binding *item, uint64_t ring_iova, uint64_t context_io
          if (regions[i].start < regions[j].end && regions[j].start < regions[i].end)
             return VK_ERROR_INITIALIZATION_FAILED;
    }
-   for (unsigned i = 0; i < 4; ++i) {
-      const auto &lane = item->lanes[i];
-      const bool bv = lane.group == 49;
-      const uint32_t slot = lane.stream_id - (bv ? 171u : 95u);
-      if (slot >= (bv ? 12u : 24u))
-         return VK_ERROR_FEATURE_NOT_PRESENT;
-      (bv ? program.bv_sp_slot_mask : program.sp_slot_mask) |= 1u << slot;
-   }
+   program.sp_slot_mask = item->config[0xb1];
+   program.bv_sp_slot_mask = item->config[0xc9];
    if (out)
       *out = program;
    return VK_SUCCESS;
@@ -1898,12 +2033,12 @@ completed_writer(void *object, tu_pil_writer_program *out)
       *out = {};
       for (unsigned pipe = 0; pipe < 2; pipe++) {
          out->cursor[pipe] = words[(96 + 16 * pipe + 8) / 4];
-         if (words[(saved_offset + 32) / 4 + pipe] == 1)
+         if (words[(execution->recording->saved + 32) / 4 + pipe] == 1)
             out->observed_pipes |= 1u << pipe;
       }
       for (unsigned pipe = 0; pipe < 2; pipe++) {
          const auto *c = words + (128 + pipe * 32) / 4;
-         const auto *raw = words + (context_header + pipe * context_capacity * 16) / 4;
+         const auto *raw = words + execution->recording->layout.streams[pipe].payload_offset / 4;
          mesa_logi("PIL payload ts=%u pipe=%u firstRecordChanged=%u", execution->timestamp, pipe,
                    raw[0] != 0xf1aa00c5);
          mesa_logi("PIL setup ts=%u pipe=%u baseLo/baseHi/mask/start/mode=%u/%u/%u/%u/%u",
@@ -1915,7 +2050,7 @@ completed_writer(void *object, tu_pil_writer_program *out)
             mesa_logi("PIL draw setup ts=%u phase=%u pipe=%u baseLo/start=%u/%u",
                       execution->timestamp, j / 2, j % 2, d[0], d[1]);
       }
-      const auto *m = words + (saved_offset + 16) / 4;
+      const auto *m = words + (execution->recording->saved + 16) / 4;
       mesa_logi("PIL context ts=%u final=%u,%u observed=%x back/away BR=%u/%u BV=%u/%u",
                 execution->timestamp, out->cursor[0], out->cursor[1], out->observed_pipes,
                 m[0], m[1], m[2], m[3]);

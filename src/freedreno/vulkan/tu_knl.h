@@ -144,10 +144,10 @@ struct tu_knl {
 
    VkResult (*device_init)(struct tu_device *dev);
    void (*device_finish)(struct tu_device *dev);
-   /* Acquire a KGSL counter and return its LOPC stream ID (UINT32_MAX if unknown).
-    * Passing NULL releases the reference to the specified countable. */
    int (*pil_queue_power_vote)(struct tu_queue *queue, bool fixed);
-   int (*pil_counter_lease)(struct tu_device *dev, uint32_t group, uint32_t counter, uint32_t *stream_id);
+   /* Acquire a KGSL counter and return the offset of its counter register.
+    * Passing NULL releases the reference to the specified countable. */
+   int (*pil_counter_lease)(struct tu_device *dev, uint32_t group, uint32_t counter, uint32_t *offset);
    int (*device_get_gpu_timestamp)(struct tu_device *dev, uint64_t *ts);
    int (*device_get_suspend_count)(struct tu_device *dev, uint64_t *suspend_count);
    VkResult (*device_check_status)(struct tu_device *dev);
