@@ -347,11 +347,21 @@ enable_lanes_locked(tu_device *dev, uint32_t mode, uint32_t count, const uint32_
          uint32_t offset = 0;
          int err = dev->instance->knl->pil_counter_lease(dev, groups[i], ids[i], &offset);
          if (err) {
-            status = {1, status.requests, TU_PIL_LANES_NO_COUNTER, mode, count, 0, groups[i], ids[i],
-                      status.flags};
+            /* As for a lane without a route: accept the request, sample
+             * nothing, drop every execution and report it in the status. */
             mesa_logw("PIL lane %u:%u: no free KGSL counter (%d)", groups[i], ids[i], err);
-            release_leases(dev);
-            return unavailable;
+            c.stream = unrouted_stream;
+            c.pipe = pipe_br;
+            c.trigger = c.select = 0;
+            c.unrouted = true;
+            state->counter_count++;
+            if (!unrouted++) {
+               status.reason = TU_PIL_LANES_NO_COUNTER;
+               status.group = groups[i];
+               status.selector = ids[i];
+            }
+            state->lane_counter[i] = j;
+            continue;
          }
          c.leased = true;
          state->counter_count++;
