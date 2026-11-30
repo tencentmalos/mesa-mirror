@@ -2840,6 +2840,7 @@ tu_CmdBlitImage2(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(tu_image, src_image, pBlitImageInfo->srcImage);
    VK_FROM_HANDLE(tu_image, dst_image, pBlitImageInfo->dstImage);
+   tu_pil_stage_boundary(cmd, &cmd->cs, TU_PIL_STAGE_BLIT, false);
 
    for (uint32_t i = 0; i < pBlitImageInfo->regionCount; ++i) {
       /* can't blit both depth and stencil at once with D32_S8
@@ -2862,6 +2863,7 @@ tu_CmdBlitImage2(VkCommandBuffer commandBuffer,
    if (dst_image->lrz_layout.lrz_total_size) {
       tu_disable_lrz<CHIP>(cmd, &cmd->cs, dst_image);
    }
+   tu_pil_stage_boundary(cmd, &cmd->cs, TU_PIL_STAGE_BLIT, true);
 }
 TU_GENX(tu_CmdBlitImage2);
 
@@ -3027,6 +3029,7 @@ tu_CmdCopyBufferToImage2(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(tu_buffer, src_buffer, pCopyBufferToImageInfo->srcBuffer);
 
    trace_start_copy_buffer_to_image(&cmd->trace, &cmd->cs, cmd, dst_image->vk.format);
+   tu_pil_stage_boundary(cmd, &cmd->cs, TU_PIL_STAGE_BLIT, false);
 
    for (unsigned i = 0; i < pCopyBufferToImageInfo->regionCount; ++i)
       tu_copy_buffer_to_image<CHIP>(cmd, src_buffer, dst_image,
@@ -3035,6 +3038,7 @@ tu_CmdCopyBufferToImage2(VkCommandBuffer commandBuffer,
    if (dst_image->lrz_layout.lrz_total_size) {
       tu_disable_lrz<CHIP>(cmd, &cmd->cs, dst_image);
    }
+   tu_pil_stage_boundary(cmd, &cmd->cs, TU_PIL_STAGE_BLIT, true);
 
    trace_end_copy_buffer_to_image(&cmd->trace, &cmd->cs);
 }
@@ -3248,6 +3252,7 @@ tu_CmdCopyImageToBuffer2(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(tu_buffer, dst_buffer, pCopyImageToBufferInfo->dstBuffer);
 
    trace_start_copy_image_to_buffer(&cmd->trace, &cmd->cs, cmd, src_image->vk.format);
+   tu_pil_stage_boundary(cmd, &cmd->cs, TU_PIL_STAGE_BLIT, false);
 
    bool unaligned_store = false;
    for (unsigned i = 0; i < pCopyImageToBufferInfo->regionCount; ++i)
@@ -3256,6 +3261,7 @@ tu_CmdCopyImageToBuffer2(VkCommandBuffer commandBuffer,
                               &unaligned_store);
 
    after_buffer_unaligned_buffer_store<CHIP>(cmd, unaligned_store);
+   tu_pil_stage_boundary(cmd, &cmd->cs, TU_PIL_STAGE_BLIT, true);
 
    trace_end_copy_image_to_buffer(&cmd->trace, &cmd->cs);
 }
@@ -3945,6 +3951,7 @@ tu_CmdUpdateBuffer(VkCommandBuffer commandBuffer,
    }
 
    trace_start_update_buffer(&cmd->trace, &cmd->cs, cmd);
+   tu_pil_stage_boundary(cmd, &cmd->cs, TU_PIL_STAGE_BLIT, false);
 
    /* As in tu_CmdCopyBuffer2(), the largest viable block size is used. */
    uint64_t alignment_target = dataSize | vk_buffer_address(&buffer->vk, dstOffset);
@@ -3960,6 +3967,7 @@ tu_CmdUpdateBuffer(VkCommandBuffer commandBuffer,
                      tmp.iova, dataSize, block_size, &unaligned_store);
 
    after_buffer_unaligned_buffer_store<CHIP>(cmd, unaligned_store);
+   tu_pil_stage_boundary(cmd, &cmd->cs, TU_PIL_STAGE_BLIT, true);
 
    trace_end_update_buffer(&cmd->trace, &cmd->cs, dataSize, unaligned_store);
 }
@@ -4069,6 +4077,7 @@ tu_CmdResolveImage2(VkCommandBuffer commandBuffer,
 
    trace_start_resolve_image(&cmd->trace, &cmd->cs, cmd, src_image->vk.format,
                              dst_image->vk.format);
+   tu_pil_stage_boundary(cmd, cs, TU_PIL_STAGE_BLIT, false);
 
    enum pipe_format src_format =
       vk_format_to_pipe_format(src_image->vk.format);
@@ -4117,6 +4126,7 @@ tu_CmdResolveImage2(VkCommandBuffer commandBuffer,
       tu_disable_lrz<CHIP>(cmd, &cmd->cs, dst_image);
    }
 
+   tu_pil_stage_boundary(cmd, cs, TU_PIL_STAGE_BLIT, true);
    trace_end_resolve_image(&cmd->trace, &cmd->cs);
 }
 TU_GENX(tu_CmdResolveImage2);
@@ -4455,6 +4465,7 @@ tu_CmdClearColorImage(VkCommandBuffer commandBuffer,
 
    trace_start_clear_color_image(&cmd->trace, &cmd->cs, cmd, image->vk.format);
    cmd->pil_count_non_draw();
+   tu_pil_stage_boundary(cmd, &cmd->cs, TU_PIL_STAGE_BLIT, false);
 
    bool use_generic_clear = use_generic_clear_for_image_clear(cmd, image);
    if (use_generic_clear) {
@@ -4479,6 +4490,7 @@ tu_CmdClearColorImage(VkCommandBuffer commandBuffer,
       cmd->state.cache.flush_bits |= TU_CMD_FLAG_BLIT_CACHE_CLEAN;
       tu_emit_cache_flush<CHIP>(cmd);
    }
+   tu_pil_stage_boundary(cmd, &cmd->cs, TU_PIL_STAGE_BLIT, true);
 
    trace_end_clear_color_image(&cmd->trace, &cmd->cs);
 }
@@ -4499,6 +4511,7 @@ tu_CmdClearDepthStencilImage(VkCommandBuffer commandBuffer,
    trace_start_clear_depth_stencil_image(&cmd->trace, &cmd->cs, cmd,
                                          image->vk.format);
    cmd->pil_count_non_draw();
+   tu_pil_stage_boundary(cmd, &cmd->cs, TU_PIL_STAGE_BLIT, false);
 
    bool use_generic_clear = use_generic_clear_for_image_clear(cmd, image);
    if (use_generic_clear) {
@@ -4540,6 +4553,7 @@ tu_CmdClearDepthStencilImage(VkCommandBuffer commandBuffer,
       cmd->state.cache.flush_bits |= TU_CMD_FLAG_BLIT_CACHE_CLEAN;
       tu_emit_cache_flush<CHIP>(cmd);
    }
+   tu_pil_stage_boundary(cmd, &cmd->cs, TU_PIL_STAGE_BLIT, true);
 
    tu_lrz_clear_depth_image<CHIP>(cmd, image, pDepthStencil, rangeCount, pRanges);
 
