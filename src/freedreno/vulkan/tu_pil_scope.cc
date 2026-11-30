@@ -2201,7 +2201,13 @@ arm_writer(VkCommandBuffer handle, tu_scope_monitor *monitor)
 
 struct tu_pil_execution {
    tu_queue *queue;
+   /* Only valid until tu_pil_finish_executions(): a reused monitor or a
+    * reset command buffer may erase the binding before the profiling layer
+    * reads the result. What the readers need is copied below. */
    scope_binding *recording;
+   size_t saved;
+   tu_lopc_layout layout;
+   bool unrouted, unsampled_bv;
    tu_scope_submission *slot;
    tu_pil_execution *next;
    tu_bo *source;
@@ -2228,24 +2234,24 @@ static VkResult
 execution_prefix(void *object)
 {
    auto *execution = static_cast<tu_pil_execution *>(object);
-   const auto *item = execution->recording;
    /* Drop a result by emptying its record streams. Failing here instead
     * leaves the profiling layer to parse an unprepared blob, which crashed it. */
    bool drop = false;
-   if (execution->scoped && item->unrouted) {
+   if (execution->scoped && execution->unrouted) {
       mesa_logw_once("PIL: no results for a lane set with counters that have no low-overhead route");
       drop = true;
    }
    auto *words = (uint32_t *)execution->bo->map;
    /* The end of the scope stores 1 on each pipe that executed it. */
-   if (execution->scoped && item->unsampled_bv && words[(item->saved + 32) / 4 + pipe_bv] == 1) {
+   if (execution->scoped && execution->unsampled_bv &&
+       words[(execution->saved + 32) / 4 + pipe_bv] == 1) {
       mesa_logw("PIL: dropping submission %u, its BV pipe ran with unsampled BV counters",
                 execution->submit_id);
       drop = true;
    }
    if (drop) {
       for (unsigned pipe = 0; pipe < 2; pipe++)
-         words[(item->layout.streams[pipe].status_offset + 8) / 4] = 0;
+         words[(execution->layout.streams[pipe].status_offset + 8) / 4] = 0;
    }
    return write_submit_prefix(execution->queue->device, execution->bo, execution->clock,
                               execution->submit_id);
@@ -2260,12 +2266,12 @@ completed_writer(void *object, tu_pil_writer_program *out)
       *out = {};
       for (unsigned pipe = 0; pipe < 2; pipe++) {
          out->cursor[pipe] = words[(96 + 16 * pipe + 8) / 4];
-         if (words[(execution->recording->saved + 32) / 4 + pipe] == 1)
+         if (words[(execution->saved + 32) / 4 + pipe] == 1)
             out->observed_pipes |= 1u << pipe;
       }
       for (unsigned pipe = 0; pipe < 2; pipe++) {
          const auto *c = words + (128 + pipe * 32) / 4;
-         const auto *raw = words + execution->recording->layout.streams[pipe].payload_offset / 4;
+         const auto *raw = words + execution->layout.streams[pipe].payload_offset / 4;
          mesa_logi("PIL payload ts=%u pipe=%u firstRecordChanged=%u", execution->timestamp, pipe,
                    raw[0] != 0xf1aa00c5);
          mesa_logi("PIL setup ts=%u pipe=%u baseLo/baseHi/mask/start/mode=%u/%u/%u/%u/%u",
@@ -2277,7 +2283,7 @@ completed_writer(void *object, tu_pil_writer_program *out)
             mesa_logi("PIL draw setup ts=%u phase=%u pipe=%u baseLo/start=%u/%u",
                       execution->timestamp, j / 2, j % 2, d[0], d[1]);
       }
-      const auto *m = words + (execution->recording->saved + 16) / 4;
+      const auto *m = words + (execution->saved + 16) / 4;
       mesa_logi("PIL context ts=%u final=%u,%u observed=%x back/away BR=%u/%u BV=%u/%u",
                 execution->timestamp, out->cursor[0], out->cursor[1], out->observed_pipes,
                 m[0], m[1], m[2], m[3]);
@@ -2331,6 +2337,11 @@ tu_pil_prepare_execution(tu_queue *queue, tu_cmd_buffer *cmd,
       return VK_ERROR_OUT_OF_HOST_MEMORY;
    execution->queue = queue;
    execution->recording = item;
+   execution->saved = item->saved;
+   execution->layout = item->layout;
+   execution->layout.lanes = nullptr; /* the binding's; the slot keeps its own copy */
+   execution->unrouted = item->unrouted;
+   execution->unsampled_bv = item->unsampled_bv;
    execution->scoped = cmd->pil_context_bo != nullptr;
    execution->source = tu_bo_get_ref(item->source);
    execution->sdk = state->sdk;
