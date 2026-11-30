@@ -174,7 +174,7 @@ reserve_lopc_lanes(VkDevice device, uint32_t mode, uint32_t count, const uint32_
    if (sdk) {
       mesa_logi("PIL SDK enable mode=%u count=%u options=%#x", mode, count, flags);
       if (groups && ids)
-         for (unsigned i = 0; i < MIN2(count, 64u); ++i)
+         for (unsigned i = 0; i < MIN2(count, 256u); ++i)
             mesa_logi("PIL SDK lane %u/%u %u:%u", i, count, groups[i], ids[i]);
    }
    if (!(sdk && mode == 1 && flags == 0x3) && (mode != 5 || (flags & ~0x2u) != 0xd5u))
@@ -649,11 +649,31 @@ struct sel_override { uint16_t reg; uint32_t value; };
 static const sel_override *
 sel_overrides(unsigned *count)
 {
-   static sel_override items[24];
+   static sel_override items[128];
    static unsigned n = 0;
    static std::once_flag once;
    std::call_once(once, [] {
       const char *env = os_get_option("TU_PIL_SEL");
+      /* "all": every cluster trigger and every select bit, BR and BV. */
+      if (env && !strcmp(env, "all")) {
+         static constexpr uint16_t trig[] = {0x701, 0x702, 0x703, 0x704, 0x707, 0x708, 0x709, 0x70a, 0x70f,
+                                             0x7a1, 0x7a2, 0x7a3, 0x7a4, 0x7a5, 0x7a6, 0x7a7,
+                                             0x7a8, 0x7a9, 0x7aa, 0x7ab, 0x7ac};
+         static sel_override all[128];
+         unsigned k = 0;
+         for (uint16_t reg : trig)
+            all[k++] = {reg, 1};
+         auto sel = [&](uint16_t first, uint16_t last) {
+            for (uint16_t reg = first; reg <= last; reg++)
+               all[k++] = {reg, 0xffffffff};
+         };
+         sel(0x710, 0x716); sel(0x720, 0x724); sel(0x730, 0x732); sel(0x740, 0x740);
+         sel(0x7ad, 0x7c3); sel(0x7c5, 0x7d3);
+         memcpy(items, all, MIN2(k, ARRAY_SIZE(items)) * sizeof(items[0]));
+         n = MIN2(k, (unsigned)ARRAY_SIZE(items));
+         mesa_logi("PIL discovery select: all clusters (%u registers)", n);
+         return;
+      }
       while (env && *env && n < ARRAY_SIZE(items)) {
          char *end = nullptr;
          unsigned long reg = strtoul(env, &end, 16);
