@@ -674,6 +674,31 @@ sel_overrides(unsigned *count)
          mesa_logi("PIL discovery select: all clusters (%u registers)", n);
          return;
       }
+      /* [b]s<N> / [b]u<N>: select word N of every sliced / unsliced cluster
+       * of BR (or BV with the b prefix), with all triggers of that set. */
+      if (env && (env[0] == 's' || env[0] == 'u' || (env[0] == 'b' && (env[1] == 's' || env[1] == 'u')))) {
+         const bool bv = env[0] == 'b';
+         const bool sliced = env[bv] == 's';
+         const unsigned word = atoi(env + bv + 1);
+         struct cluster { uint16_t trig, sel, words; };
+         static constexpr cluster br_s[] = {{0x7a1, 0x7ad, 4}, {0x7a2, 0x7b1, 4}, {0x7a3, 0x7b5, 2}, {0x7a4, 0x7b7, 3},
+                                            {0x7a5, 0x7ba, 4}, {0x7a6, 0x7be, 2}, {0x7a7, 0x7c0, 4}};
+         static constexpr cluster br_u[] = {{0x701, 0x710, 3}, {0x702, 0x713, 2}, {0x703, 0x715, 1},
+                                            {0x704, 0x716, 1}, {0x707, 0x720, 2}};
+         static constexpr cluster bv_s[] = {{0x7a8, 0x7c5, 4}, {0x7a9, 0x7c9, 4}, {0x7aa, 0x7cd, 2}, {0x7ab, 0x7cf, 3},
+                                            {0x7ac, 0x7d2, 2}};
+         static constexpr cluster bv_u[] = {{0x708, 0x722, 3}, {0x709, 0x730, 2}, {0x70a, 0x732, 1}, {0x70f, 0x740, 1}};
+         const cluster *set = bv ? (sliced ? bv_s : bv_u) : (sliced ? br_s : br_u);
+         const unsigned size = bv ? (sliced ? ARRAY_SIZE(bv_s) : ARRAY_SIZE(bv_u))
+                                  : (sliced ? ARRAY_SIZE(br_s) : ARRAY_SIZE(br_u));
+         for (unsigned i = 0; i < size; i++) {
+            items[n++] = {set[i].trig, 1};
+            if (word < set[i].words)
+               items[n++] = {uint16_t(set[i].sel + word), 0xffffffff};
+         }
+         mesa_logi("PIL discovery select: %s word %u (%u registers)", env, word, n);
+         return;
+      }
       while (env && *env && n < ARRAY_SIZE(items)) {
          char *end = nullptr;
          unsigned long reg = strtoul(env, &end, 16);
