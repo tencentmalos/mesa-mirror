@@ -1245,10 +1245,11 @@ static constexpr uint32_t min_ring_records = 16384, max_ring_records = 1u << 20;
 static uint32_t
 records_per_sample(const scope_binding *item, unsigned pipe)
 {
+   /* Count the discovery overrides too: they add records to every sample. */
    uint32_t selected = 0;
    for (unsigned reg = 0; reg < config_regs; reg++)
       if (pil_select_pipe(0x700 + reg) == (int)pipe)
-         selected += util_bitcount(item->config[reg]);
+         selected += util_bitcount(item->config[reg] | sel_override_value(0x700 + reg));
    return selected + 3;
 }
 
@@ -1267,8 +1268,10 @@ allocate_context(tu_device *dev, vk_object_base *parent, scope_binding *item)
    item->generation = state->generation;
    uint32_t capacity[2];
    for (unsigned pipe = 0; pipe < 2; pipe++)
-      capacity[pipe] = CLAMP(records_per_sample(item, pipe) * ring_samples, min_ring_records,
-                             max_ring_records);
+      /* A power of two, in case the DBGC wraps its write pointer with the
+       * size field as a mask. */
+      capacity[pipe] = CLAMP(util_next_power_of_two(records_per_sample(item, pipe) * ring_samples),
+                             min_ring_records, max_ring_records);
    const size_t bv_payload = context_header + size_t(capacity[0]) * 16;
    item->saved = bv_payload + size_t(capacity[1]) * 16;
    const size_t size = item->saved + 64;
