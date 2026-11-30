@@ -674,6 +674,31 @@ sel_overrides(unsigned *count)
          mesa_logi("PIL discovery select: all clusters (%u registers)", n);
          return;
       }
+      /* T<reg>[,<reg>[=<mask>]]...: every BR and BV cluster trigger, plus the
+       * listed select registers (all bits unless a hex mask follows '='). */
+      if (env && env[0] == 'T') {
+         static constexpr uint16_t trig[] = {0x701, 0x702, 0x703, 0x704, 0x707, 0x708, 0x709, 0x70a, 0x70f,
+                                             0x7a1, 0x7a2, 0x7a3, 0x7a4, 0x7a5, 0x7a6, 0x7a7,
+                                             0x7a8, 0x7a9, 0x7aa, 0x7ab, 0x7ac};
+         for (uint16_t reg : trig)
+            items[n++] = {reg, 1};
+         const char *p = env + 1;
+         while (*p && n < ARRAY_SIZE(items)) {
+            char *end = nullptr;
+            unsigned long reg = strtoul(p, &end, 16);
+            if (end == p)
+               break;
+            unsigned long mask = 0xffffffff;
+            if (*end == '=')
+               mask = strtoul(end + 1, &end, 16);
+            items[n++] = {uint16_t(reg), uint32_t(mask)};
+            if (*end != ',')
+               break;
+            p = end + 1;
+         }
+         mesa_logi("PIL discovery select: %s (%u registers)", env, n);
+         return;
+      }
       /* [b]s<N> / [b]u<N>: select word N of every sliced / unsliced cluster
        * of BR (or BV with the b prefix), with all triggers of that set. */
       if (env && (env[0] == 's' || env[0] == 'u' || (env[0] == 'b' && (env[1] == 's' || env[1] == 'u')))) {
