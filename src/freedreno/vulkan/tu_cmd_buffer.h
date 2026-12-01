@@ -755,6 +755,10 @@ struct tu_cmd_buffer
    /* DBGC cluster trigger registers the recording's counters use. */
    uint16_t pil_triggers[8];
    uint8_t pil_trigger_count;
+   /* Scope configuration IB of the active recording and its scoping start
+    * command, to restart the scope in the command stream. */
+   struct tu_cs_entry pil_restart;
+   uint32_t pil_restart_start;
    // The QCOM layer numbers draws, dispatches and explicit clears together.
    void pil_count_non_draw()
    {

@@ -844,6 +844,41 @@ stage_surface_supported(const tu_cmd_buffer *cmd)
           !pass->has_fdm && pass->subpasses[0].samples <= 8;
 }
 
+/* The DBGC producer and its triggers are not part of the context that a
+ * switch saves; only the scope state of each CP is saved and restored by the
+ * firmware. The switch-away amble therefore stops the producer: left running,
+ * its triggers fire on the other context's draws and it writes this
+ * recording's records through the other context's page table (on Odin3 the
+ * other context hangs, also with QGL's ambles reproduced in Turnip).
+ *
+ * The switch-back amble must not restart it. On Odin3 (A830, SQE 0x01500081)
+ * writing the DBGC trigger registers in a PREAMBLE_AMBLE_TYPE amble left HLSQ
+ * busy: BR later waited for WFI_PEND_CTR forever at a compute dispatch's sync
+ * point and KGSL reported "Preemption Fault: cur=2 ... next=0" (GoW4 RenderDoc
+ * replays under RB0 preemption pressure, 2026-12-01). Starting the producer
+ * there has no effect, as the firmware then restores the stopped scope state.
+ *
+ * So the command stream restarts it before the next sample, the way the
+ * scope starts: idle the pipeline, then run the same configuration IB. While
+ * the scope runs, the conditional skips both. */
+static void
+restart_stopped_scope(tu_cmd_buffer *cmd, tu_cs *cs)
+{
+   if (!cmd->pil_restart.size || cmd->pil_ring_full)
+      return;
+   tu_cond_exec_start(cs, CP_COND_REG_EXEC_0_MODE(THREAD_MODE) | CP_COND_REG_EXEC_0_BR);
+   tu_cs_emit_pkt7(cs, CP_COND_REG_EXEC, 3);
+   tu_cs_emit(cs, CP_COND_REG_EXEC_0_MODE(REG_COMPARE_IMM) | 0x7d5);
+   tu_cs_emit(cs, cmd->pil_restart_start);
+   tu_cs_emit(cs, 1);
+   // Scope running: the NOP skips the restart.
+   tu_cs_emit_pkt7(cs, CP_NOP, 6);
+   tu_cs_emit_wfi(cs);
+   tu_cs_emit_pkt7(cs, CP_WAIT_FOR_ME, 0);
+   tu_cs_emit_ib(cs, &cmd->pil_restart);
+   tu_cond_exec_end(cs);
+}
+
 // The stage mailbox is sampled around execution of the real draw IB. Both
 // the sysmem and GMEM paths use Render (3); the VSC pass uses VizPass (1).
 void
@@ -864,11 +899,18 @@ tu_pil_stage_boundary(tu_cmd_buffer *cmd, tu_cs *cs, unsigned stage, bool end)
          cmd->pil_ring_full = true;
          return;
       }
-      VkResult result = tu_cs_reserve_space(cs, 6);
+      VkResult result = tu_cs_reserve_space(cs, 32);
       if (result != VK_SUCCESS) {
          vk_command_buffer_set_error(&cmd->vk, result);
          return;
       }
+      // The end sample waits for the dispatch, and the CP can switch away
+      // there; the switch-away amble stops the producer and the sample is
+      // lost. Wait here instead, where a switch is followed by the restart.
+      if (end && cmd->pil_restart.size)
+         tu_cs_emit_wfi(cs);
+      // An end marker samples too: restart before it as well.
+      restart_stopped_scope(cmd, cs);
       const uint32_t id = (3u << 27) | cmd->pil_context_draw;
       scope_marker(cs, id | ((end ? 1u : 3u) << 22), 2);
       return;
@@ -880,11 +922,12 @@ tu_pil_stage_boundary(tu_cmd_buffer *cmd, tu_cs *cs, unsigned stage, bool end)
    } else if (cmd->pil_stages ? !stage_surface_supported(cmd) : (stage != 1 && stage != 3)) {
       return;
    }
-   VkResult result = tu_cs_reserve_space(cs, 6);
+   VkResult result = tu_cs_reserve_space(cs, 32);
    if (result != VK_SUCCESS) {
       vk_command_buffer_set_error(&cmd->vk, result);
       return;
    }
+   restart_stopped_scope(cmd, cs);
    const uint32_t event = end ? 2 : 1;
    scope_marker(cs, (stage << 16) | event, 1);
 }
@@ -1270,15 +1313,13 @@ make_scope_ambles(tu_cmd_buffer *cmd, scope_binding *item, tu_cs_entry (&entries
          if (base.size)
             tu_cs_emit_array(&sub, (const uint32_t *)((const uint8_t *)base.bo->map + base.offset),
                              base.size / 4);
-         if (away)
+         if (away) {
             stop_vertex_scope(&sub, item->source_iova + item->saved + 4 * pipe, false);
-         else {
+         } else {
+            // Restore the stream only. The command stream restarts the
+            // producer before its next sample, see restart_stopped_scope.
             bind_vertex_stream(&sub, item, pipe, true);
-            tu_cs_emit_wfi(&sub);
-            tu_cs_emit_pkt7(&sub, CP_WAIT_FOR_ME, 0);
-            emit_vertex_config(&sub, item);
             scope_cursor(&sub, true, item->source_iova + item->saved + 4 * pipe);
-            scope_marker(&sub, 0x70002, 1);
          }
          store_word(&sub, item->source_iova + item->saved + 16 + 4 * (2 * pipe + away), 1);
          entries[pipe][away] = tu_cs_end_sub_stream(&cmd->sub_cs, &sub);
@@ -1302,6 +1343,8 @@ scope_context_boundary(tu_cmd_buffer *cmd, scope_binding *item, bool end,
       emit_vertex_config(&sub, item);
       config = tu_cs_end_sub_stream(&cmd->sub_cs, &sub);
       assert(config.size == vertex_config_dwords * sizeof(uint32_t));
+      cmd->pil_restart = config;
+      cmd->pil_restart_start = scope_start(item->batch);
       rc = make_scope_ambles(cmd, item, entries);
       if (rc != VK_SUCCESS)
          return rc;
@@ -1380,6 +1423,8 @@ scope_context_boundary(tu_cmd_buffer *cmd, scope_binding *item, bool end,
       }
    }
    tu7_set_thread_br_patchpoint(cmd, cs, false);
+   if (end)
+      cmd->pil_restart = {};
    return tu_cs_get_status(cs);
 }
 
@@ -2027,6 +2072,8 @@ tu_pil_draw_boundary(tu_cmd_buffer *cmd, bool end)
          vk_command_buffer_set_error(&cmd->vk, rc);
          return;
       }
+      if (!full && !end)
+         restart_stopped_scope(cmd, &cmd->draw_cs);
       const uint32_t modes[] = {CP_COND_REG_EXEC_0_GMEM | CP_COND_REG_EXEC_0_SYSMEM,
                                 CP_COND_REG_EXEC_0_BINNING};
       for (unsigned phase = 0; !full && phase < ARRAY_SIZE(modes); phase++) {
