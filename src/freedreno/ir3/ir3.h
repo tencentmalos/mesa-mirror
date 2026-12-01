@@ -2140,8 +2140,16 @@ is_ss_producer(struct ir3_instruction *instr)
 {
    /* Non-ALU instructions (e.g., ldc.u) may write to shared registers without
     * needing (ss).
+    *
+    * shadPS4 fork: meta instructions (input/split/collect/phi) still count, as
+    * they did before upstream 5d986098594. They are not real instructions and
+    * legalize skips them, but the pre-RA scheduler uses this for its (ss)
+    * delay and outstanding-(ss) heuristics on shared values. Dropping them
+    * pushed max pressure in GoW4 compute shaders (cs_0x36a43e99, 0xded513de)
+    * just above 32 vec4 on A830, so RA targeted 48 registers and 4 waves
+    * instead of 6 and these dispatches ran ~23% slower.
     */
-   if (is_alu(instr)) {
+   if (is_alu(instr) || is_meta(instr)) {
       foreach_dst (dst, instr) {
          if (dst->flags & (IR3_REG_SHARED | IR3_REG_UNIFORM))
             return true;
