@@ -30,9 +30,11 @@ enum tu_bo_alloc_flags {
    TU_BO_ALLOC_SHAREABLE = 1 << 5,
    TU_BO_ALLOC_IMPLICIT_SYNC = 1 << 6,
    TU_BO_ALLOC_NO_32B_ROLLOVER = 1 << 7,
-   /* Marks pipeline_suballoc blocks, which TU_DEBUG=cs_recycle does not keep
-    * (mesa#16460). */
-   TU_BO_ALLOC_IB_SUBALLOC = 1 << 8,
+   /* Fork (KGSL diagnostics): command stream BOs, the only ones that
+    * TU_DEBUG=cs_recycle keeps. Upstream gives NO_32B_ROLLOVER to IB1 streams
+    * only (cc656a6ce1e), so it no longer identifies every command stream.
+    */
+   TU_BO_ALLOC_CMD_STREAM = 1 << 8,
 };
 
 enum tu_mem_sync_op {
@@ -65,7 +67,7 @@ struct tu_bo {
     * hands a retired BO back to an identical request. cs_cache_size is zero
     * for BOs that the cache must not keep.
     */
-   uint32_t cs_cache_flags;
+   uint64_t cs_cache_flags;
    uint64_t cs_cache_size;
 #endif
 
@@ -149,8 +151,18 @@ struct tu_knl {
     * Passing NULL releases the reference to the specified countable. */
    int (*pil_counter_lease)(struct tu_device *dev, uint32_t group, uint32_t counter, uint32_t *offset);
    int (*device_get_gpu_timestamp)(struct tu_device *dev, uint64_t *ts);
+   /* Optional. Samples several time domains together, returns
+    * VK_ERROR_FEATURE_NOT_PRESENT if any of the domains is not supported.
+    */
+   VkResult (*device_get_calibrated_timestamps)(struct tu_device *dev,
+                                                uint32_t count,
+                                                const VkCalibratedTimestampInfoKHR *infos,
+                                                uint64_t *ts,
+                                                uint64_t *max_deviation);
    int (*device_get_suspend_count)(struct tu_device *dev, uint64_t *suspend_count);
    VkResult (*device_check_status)(struct tu_device *dev);
+   void (*device_trace_submission_complete)(struct tu_device *dev,
+                                            struct tu_u_trace_submission_data *u_trace_submission_data);
    int (*submitqueue_new)(struct tu_device *dev, struct tu_queue *queue);
    void (*submitqueue_close)(struct tu_device *dev, struct tu_queue *queue);
    VkResult (*bo_init)(struct tu_device *dev, struct vk_object_base *base,
@@ -315,6 +327,13 @@ int
 tu_device_get_gpu_timestamp(struct tu_device *dev,
                             uint64_t *ts);
 
+VkResult
+tu_device_get_calibrated_timestamps(struct tu_device *dev,
+                                    uint32_t count,
+                                    const VkCalibratedTimestampInfoKHR *infos,
+                                    uint64_t *ts,
+                                    uint64_t *max_deviation);
+
 int
 tu_device_get_suspend_count(struct tu_device *dev,
                             uint64_t *suspend_count);
@@ -324,6 +343,10 @@ tu_device_wait_u_trace(struct tu_device *dev, struct tu_u_trace_syncobj *syncobj
 
 VkResult
 tu_device_check_status(struct vk_device *vk_device);
+
+void
+tu_device_trace_submission_complete(struct tu_device *dev,
+                                    struct tu_u_trace_submission_data *u_trace_submission_data);
 
 int
 tu_drm_submitqueue_new(struct tu_device *dev, struct tu_queue *queue);

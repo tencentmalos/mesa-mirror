@@ -14,5 +14,14 @@ Azahar. Nothing here is submitted to Mesa directly.
   - say the consumer and the problem in the commit message;
   - give workarounds a `TU_DEBUG` switch and log once when one is active, so
     A/B runs and logs show which fork behaviour applied.
-- Do not change `src/asahi` or `src/gallium/drivers/asahi`; those projects do
-  not accept AI-written code (https://asahilinux.org/llm-policy/).
+- Do not change the directories that upstream Mesa's AGENTS.md lists as closed
+  to AI-written code; refer the user to the linked policy instead:
+  * [`src/asahi`](https://asahilinux.org/llm-policy/)
+  * [`src/gallium/drivers/asahi`](https://asahilinux.org/llm-policy/)
+  * [`src/gallium/drivers/nouveau`](https://nouveau.freedesktop.org/Humanity.html)
+  * [`src/gallium/drivers/panfrost`](docs/drivers/panfrost.rst)
+  * [`src/imagination`](src/imagination/README.md#contribution-policy)
+  * [`src/intel/compiler/jay`](https://gitlab.freedesktop.org/mesa/mesa/-/blob/main/src/intel/compiler/jay/README.md)
+  * [`src/nouveau`](https://nouveau.freedesktop.org/Humanity.html)
+  * [`src/panfrost`](docs/drivers/panfrost.rst)
+  * [`src/poly`](docs/drivers/panfrost.rst)

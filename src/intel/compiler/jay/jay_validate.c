@@ -25,6 +25,7 @@ struct validate_state {
    jay_function *func;
    BITSET_WORD *defs;
    enum jay_file *files;
+   enum jay_size *sizes;
    enum validate_block_state block_state;
 };
 
@@ -72,6 +73,14 @@ chirp(struct validate_state *validate, const char *fmt, ...)
             #cond);                                                            \
    }
 
+#define CHECK_EQ(value1, value2)                                               \
+   if ((value1) != (value2)) {                                                 \
+      chirp(validate,                                                          \
+            "equality assertion failed at %s:%u\n   %s (%d) != %s (%d)",       \
+            __FILE__, __LINE__,                                                \
+            #value1, (value1), #value2, (value2));                             \
+   }
+
 static void
 validate_flagness(struct validate_state *validate,
                   jay_def def,
@@ -108,7 +117,7 @@ get_src_words(struct validate_state *validate, jay_inst *I, unsigned s)
    if (I->op == JAY_OPCODE_DPAS) {
       const unsigned dpas_exec_size = 8 * reg_unit(shader->devinfo);
       const unsigned grf_size = shader->devinfo->grf_size;
-      const unsigned acc_size_B = jay_type_size_bits(jay_dpas_acc_type(I)) / 8;
+      const unsigned acc_size_B = jay_type_size_B(jay_dpas_acc_type(I));
 
       unsigned bytes;
       switch (s) {
@@ -135,9 +144,9 @@ get_src_words(struct validate_state *validate, jay_inst *I, unsigned s)
    unsigned elsize = jay_type_vector_length(jay_src_type(I, s));
 
    if (I->src[s].file == GPR && I->dst.file == UGPR) {
-      CHECK(jay_num_values(I->dst) ==
-               adjust_width_for_type(simd_width, I->type) ||
-            I->op == JAY_OPCODE_SEND);
+      if (I->op != JAY_OPCODE_SEND)
+         CHECK_EQ(jay_num_values(I->dst),
+                  adjust_width_for_type(simd_width, I->type));
 
       return elsize;
    } else if (I->src[s].file == UGPR && jay_num_values(I->src[s]) > elsize) {
@@ -157,12 +166,15 @@ validate_ssa(struct validate_state *validate, jay_inst *I)
       CHECK(BITSET_TEST(validate->defs, ssa_index) && "defs dominate uses");
       CHECK(validate->files[ssa_index] == I->src[src_index].file &&
             "consistent files");
+      CHECK(validate->sizes[ssa_index] == I->src[src_index].size &&
+            "consistent sizes");
    }
 
    jay_foreach_dst_index(I, d, ssa_index) {
       CHECK(!BITSET_TEST(validate->defs, ssa_index) && "single definition");
       BITSET_SET(validate->defs, ssa_index);
       validate->files[ssa_index] = d.file;
+      validate->sizes[ssa_index] = d.size;
    }
 }
 
@@ -194,8 +206,6 @@ validate_def(struct validate_state *validate,
       CHECK(!def.num_values_m1);
       CHECK(!def.negate);
       CHECK(!def.abs);
-   } else if (def.file == ACCUM || def.hi) {
-      CHECK(validate->post_ra);
    } else {
       CHECK(jay_base_index(def) != JAY_SENTINEL || validate->post_ra);
    }
@@ -214,7 +224,8 @@ validate_def(struct validate_state *validate,
          jay_simd_width_logical(validate->func->shader, I) > 1 ||
          I->op == JAY_OPCODE_SHUFFLE ||
          I->op == JAY_OPCODE_MOV_INDIRECT ||
-         I->op == JAY_OPCODE_BROADCAST_IMM);
+         I->op == JAY_OPCODE_BROADCAST_IMM ||
+         I->op == JAY_OPCODE_MOVI);
 }
 
 /**
@@ -243,6 +254,12 @@ validate_inst(struct validate_state *validate, jay_inst *I)
       validate_ssa(validate, I);
    }
 
+   /* Check that the destination register is large enough to hold the
+    * destination type. This guards against silly things like "half = mov.u32"
+    */
+   CHECK(jay_is_null(I->dst) ||
+         (jay_type_size_bits(I->type) / 16) <= jay_num_regs(I->dst));
+
    CHECK(I->num_srcs <= JAY_MAX_SRCS);
 
    validate_flagness(validate, I->dst, I->type, "destination");
@@ -270,8 +287,7 @@ validate_inst(struct validate_state *validate, jay_inst *I)
 
    /* We should not be clobbering multiple flags in SIMD16 with a mov.u32 */
    CHECK(!(I->dst.file == FLAG &&
-           jay_type_size_bits(I->type) >
-              jay_type_size_bits(jay_flag_type(validate->func))));
+           jay_type_size_bits(I->type) > jay_flag_bits(validate->func)));
 
    unsigned num_srcs = I->num_srcs;
 
@@ -300,7 +316,8 @@ validate_inst(struct validate_state *validate, jay_inst *I)
    /* Number of sources should match for our opcode.  If opinfo->num_srcs
     * is zero, then it may actually take a variable number of sources.
     */
-   CHECK(num_srcs == opinfo->num_srcs || opinfo->num_srcs == 0);
+   if (opinfo->num_srcs != 0)
+      CHECK_EQ(num_srcs, opinfo->num_srcs);
 
    for (unsigned s = 0; s < num_srcs; s++) {
       if (jay_is_ssa(I->src[s]) && !jay_is_null(I->src[s])) {
@@ -309,8 +326,9 @@ validate_inst(struct validate_state *validate, jay_inst *I)
          if ((I->op != JAY_OPCODE_SEND || s < 2) &&
              I->op != JAY_OPCODE_SHUFFLE &&
              I->op != JAY_OPCODE_MOV_INDIRECT &&
-             I->op != JAY_OPCODE_BROADCAST_IMM) {
-            CHECK(expected == words);
+             I->op != JAY_OPCODE_BROADCAST_IMM &&
+             I->op != JAY_OPCODE_MOVI) {
+            CHECK_EQ(expected, words);
          }
 
          validate_flagness(validate, I->src[s], jay_src_type(I, s), "source");
@@ -323,34 +341,32 @@ validate_inst(struct validate_state *validate, jay_inst *I)
 
    /* Pure flag operations must be bitwise for our lowering to work */
    CHECK(I->type != JAY_TYPE_U1 ||
-         (I->op == JAY_OPCODE_PHI_DST || I->op == JAY_OPCODE_UNDEF) ||
-         (I->op == JAY_OPCODE_MOV || I->op == JAY_OPCODE_NOT) ||
-         (I->op >= JAY_OPCODE_AND || I->op == JAY_OPCODE_XOR) ||
-         (I->op == JAY_OPCODE_DEMOTE || I->op == JAY_OPCODE_IS_HELPER));
+         I->op == JAY_OPCODE_PHI_DST || I->op == JAY_OPCODE_PHI_SRC ||
+         I->op == JAY_OPCODE_UNDEF || I->op == JAY_OPCODE_MOV ||
+         I->op == JAY_OPCODE_NOT || I->op == JAY_OPCODE_AND ||
+         I->op == JAY_OPCODE_OR || I->op == JAY_OPCODE_XOR ||
+         I->op == JAY_OPCODE_DEMOTE || I->op == JAY_OPCODE_IS_HELPER);
 
    if (I->op == JAY_OPCODE_DPAS) {
-      CHECK(jay_num_values(I->dst) == get_src_words(validate, I, 0));
+      CHECK_EQ(jay_num_values(I->dst), get_src_words(validate, I, 0));
    } else if (I->op == JAY_OPCODE_SEL) {
       CHECK(jay_is_flag(I->src[2]) && "SEL src[2] (selector) must be a flag");
    } else if (I->op == JAY_OPCODE_SYNC) {
       CHECK(validate->post_ra && "SYNC does not exist while scheduling");
    } else if (I->op == JAY_OPCODE_ZIP) {
-      unsigned ugpr_per_grf = jay_ugpr_per_grf(validate->func->shader);
       CHECK(I->dst.file == GPR);
 
       jay_foreach_src(I, s) {
-         if (s < jay_grf_per_gpr(validate->func->shader)) {
-            CHECK(I->src[s].file == UGPR &&
-                  jay_num_values(I->src[s]) == ugpr_per_grf);
-         } else {
-            CHECK(jay_is_null(I->src[s]));
-         }
+         bool is_null = s >= jay_grf_per_gpr(validate->func->shader);
+
+         CHECK(jay_is_null(I->src[s]) == is_null);
+         CHECK(I->src[s].file == UGPR || is_null);
       }
    } else if (I->op == JAY_OPCODE_SLICE_REPACK) {
       const bool unpack = jay_slice_repack_unpack(I);
       const unsigned pf = 1 << jay_slice_repack_factor_log2(I);
       CHECK(pf == 1 || pf == 2 || pf == 4);
-      CHECK(jay_num_values(I->dst) == (unpack ? pf : 1));
+      CHECK_EQ(jay_num_values(I->dst), (unpack ? pf : 1));
    } else if (I->op == JAY_OPCODE_BROADCAST_IMM) {
       CHECK(jay_broadcast_imm_lane(I) <
                validate->func->shader->dispatch_width &&
@@ -364,6 +380,8 @@ jay_validate_function(struct validate_state *validate)
    validate->defs = BITSET_CALLOC(validate->func->ssa_alloc);
    validate->files =
       calloc(validate->func->ssa_alloc, sizeof(validate->files[0]));
+   validate->sizes =
+      calloc(validate->func->ssa_alloc, sizeof(validate->sizes[0]));
 
    BITSET_WORD *blocks = BITSET_CALLOC(validate->func->num_blocks);
    unsigned min_block = 0;
@@ -390,8 +408,8 @@ jay_validate_function(struct validate_state *validate)
        * are no other back edges.
        */
       if (block->loop_header) {
-         CHECK(jay_num_predecessors(block, GPR) == 2);
-         CHECK(jay_num_predecessors(block, UGPR) == 2);
+         CHECK_EQ(jay_num_predecessors(block, GPR), 2);
+         CHECK_EQ(jay_num_predecessors(block, UGPR), 2);
          jay_block **preds = jay_predecessors(block, GPR)->data;
          CHECK(BITSET_TEST(blocks, preds[0]->index));
          CHECK(!BITSET_TEST(blocks, preds[1]->index));
@@ -448,6 +466,7 @@ jay_validate_function(struct validate_state *validate)
 
    free(validate->defs);
    free(validate->files);
+   free(validate->sizes);
    free(blocks);
 }
 
