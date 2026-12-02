@@ -79,7 +79,6 @@ enum tu_debug_flags : uint64_t
    TU_DEBUG_KGSL_PREEMPT_RB          = BITFIELD64_BIT(40),
    TU_DEBUG_KGSL_PREEMPT_FG          = BITFIELD64_BIT(41),
    TU_DEBUG_CMD_NO_PREEMPT           = BITFIELD64_BIT(42),
-   TU_DEBUG_LRZFC                    = BITFIELD64_BIT(43),
    TU_DEBUG_NO_CS_REEMIT             = BITFIELD64_BIT(44),
    TU_DEBUG_CS_RECYCLE               = BITFIELD64_BIT(45),
    TU_DEBUG_CS_DSB                   = BITFIELD64_BIT(46),
