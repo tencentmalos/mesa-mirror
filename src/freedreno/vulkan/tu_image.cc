@@ -863,6 +863,9 @@ tu_image_init(struct tu_device *device, struct tu_image *image,
                                  image->total_size, image->vk.array_layers);
 
       image->total_size += image->lrz_layout.lrz_total_size;
+      image->lrz_cur_buffer_init_pending =
+         CHIP >= A8XX && image->lrz_layout.lrz_total_size &&
+         !TU_DEBUG(LRZ_NO_SEL_INIT);
    } else {
       image->lrz_layout.lrz_height = 0;
       image->lrz_layout.lrz_total_size = 0;

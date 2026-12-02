@@ -3293,6 +3293,12 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
                 "dispatch (shadPS4 workaround, TU_DEBUG=nocsreemit "
                 "disables it)");
 
+   /* See tu_lrz_init_cur_buffers(). */
+   if (physical_device->info->chip >= A8XX && !TU_DEBUG(LRZ_NO_SEL_INIT))
+      mesa_logi("A8XX: LRZ current-buffer selectors are written on the first "
+                "LRZ use of each depth image (TU_DEBUG=lrznoselinit disables "
+                "it)");
+
    /* Initialize a condition variable for timeline semaphore */
    pthread_condattr_t condattr;
    if (pthread_condattr_init(&condattr) != 0) {

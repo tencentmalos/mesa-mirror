@@ -238,6 +238,63 @@ tu6_disable_lrz_via_depth_view(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
    tu_emit_event_write<CHIP>(cmd, cs, FD_LRZ_FLUSH);
 }
 
+/* A8XX: the LRZ unit picks which of the two LRZ buffers (and which half of the
+ * fast-clear flag RAM and which metadata record) it uses from the
+ * bv_cur_buffer/br_cur_buffer selectors in the image's LRZ metadata, one
+ * 64-byte record per slice. Only bit 0 matters, LRZ_FLIP writes (x & 1) ^ 1,
+ * and nothing else writes them: the hardware reads whatever the memory held.
+ * Measured on Odin3 (A830, 3 slices) with a standalone probe that binds a
+ * depth image to host-visible memory.
+ *
+ * When the image memory held other data, BV and BR can start with different
+ * selectors. With concurrent binning BV then writes one LRZ buffer while BR
+ * tests against the other one: in the probe, seeding them to different values
+ * made the second depth-cleared pass render wrong depth and the draws of the
+ * next pass were culled completely; equal values (0/0, 1/1, 2/2, odd/odd)
+ * rendered identically. Before LRZ fast clear was re-enabled on A8XX, every
+ * render pass with LRZ had concurrent binning disabled, which hid this.
+ *
+ * Write both selectors to 0 on the first LRZ use of the image. Doing it on
+ * every pass would break the double buffering: BV of a later pass may run
+ * while BR still reads the buffer of an earlier pass. On the first use no
+ * earlier pass can be using this image's LRZ. The writes are done by the one
+ * thread that runs the sequence (BV with concurrent binning, else BR), before
+ * its LRZ_FLIP; BR only flips after waiting for BV's binning of the same pass.
+ */
+template <chip CHIP>
+static void
+tu_lrz_emit_init_cur_buffers(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
+                             const struct tu_image *image)
+{
+   if constexpr (CHIP >= A8XX) {
+      using LRZFC = fd_lrzfc_layout<CHIP>;
+      const uint64_t fc_iova = image->iova + image->lrz_layout.lrz_fc_offset;
+      const uint32_t slices = cmd->device->physical_device->info->num_slices;
+
+      for (uint32_t slice = 0; slice < slices; slice++) {
+         tu_cs_emit_pkt7(cs, CP_MEM_WRITE, 3);
+         tu_cs_emit_qw(cs, fc_iova + offsetof(LRZFC, bv_cur_buffer) + 64 * slice);
+         tu_cs_emit(cs, 0);
+         tu_cs_emit_pkt7(cs, CP_MEM_WRITE, 3);
+         tu_cs_emit_qw(cs, fc_iova + offsetof(LRZFC, br_cur_buffer) + 64 * slice);
+         tu_cs_emit(cs, 0);
+      }
+      tu_cs_emit_pkt7(cs, CP_WAIT_MEM_WRITES, 0);
+   }
+}
+
+/* Decide once per render pass, see tu_lrz_state::init_cur_buffers. */
+static bool
+tu_lrz_take_init_cur_buffers(struct tu_lrz_state *lrz, struct tu_image *image)
+{
+   if (!lrz->init_cur_buffers_decided) {
+      lrz->init_cur_buffers =
+         p_atomic_xchg(&image->lrz_cur_buffer_init_pending, 0) != 0;
+      lrz->init_cur_buffers_decided = true;
+   }
+   return lrz->init_cur_buffers;
+}
+
 static void
 tu_lrz_init_state(struct tu_cmd_buffer *cmd,
                   const struct tu_render_pass_attachment *att,
@@ -647,6 +704,9 @@ tu_lrz_tiling_begin(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
 
    tu6_emit_lrz_buffer<CHIP>(cs, lrz->image_view->image);
 
+   if (tu_lrz_take_init_cur_buffers(lrz, lrz->image_view->image))
+      tu_lrz_emit_init_cur_buffers<CHIP>(cmd, cs, lrz->image_view->image);
+
    if (lrz->reuse_previous_state) {
       /* Reuse previous LRZ state, LRZ cache is assumed to be
        * already invalidated by previous renderpass.
@@ -860,9 +920,15 @@ tu_lrz_before_sysmem_br(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
          const unsigned if_dwords = 4, else_dwords = if_dwords;
          uint64_t lrz_fc_iova =
             lrz->image_view->image->iova + lrz->image_view->image->lrz_layout.lrz_fc_offset;
-         // FIXME hard-coding A7XX here and below is wrong!
+         /* Upstream hard-codes the A7XX layout here. On A8XX those offsets
+          * fall into the fast-clear flag RAM (fc1), so the selector and the
+          * clear value were read from flag bits. The A8XX offsets below
+          * (slice 0) are where the hardware reads br_cur_buffer and writes
+          * depth_clear_val on Odin3, see tu_lrz_emit_init_cur_buffers().
+          */
+         using LRZFC = fd_lrzfc_layout<CHIP >= A8XX ? A8XX : A7XX>;
          uint64_t br_cur_buffer_iova =
-            lrz_fc_iova + offsetof(fd_lrzfc_layout<A7XX>, br_cur_buffer);
+            lrz_fc_iova + offsetof(LRZFC, br_cur_buffer);
 
          /* Make sure the value is written to memory. */
          tu_emit_event_write<CHIP>(cmd, cs, FD_CACHE_CLEAN);
@@ -878,13 +944,13 @@ tu_lrz_before_sysmem_br(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
          tu_cs_emit(cs, if_dwords + 1);
          /*    GRAS_LRZ_DEPTH_CLEAR = lrz_fc->buffer[1].depth_clear_val */
          cs->mem_to_reg(GRAS_LRZ_DEPTH_CLEAR(CHIP),
-                        lrz_fc_iova + offsetof(fd_lrzfc_layout<A7XX>, buffer[1].depth_clear_val));
+                        lrz_fc_iova + offsetof(LRZFC, buffer[1].depth_clear_val));
 
          /* } else { */
          tu_cs_emit_pkt7(cs, CP_NOP, else_dwords);
          /*    GRAS_LRZ_DEPTH_CLEAR = lrz_fc->buffer[0].depth_clear_val */
          cs->mem_to_reg(GRAS_LRZ_DEPTH_CLEAR(CHIP),
-                        lrz_fc_iova + offsetof(fd_lrzfc_layout<A7XX>, buffer[0].depth_clear_val));
+                        lrz_fc_iova + offsetof(LRZFC, buffer[0].depth_clear_val));
          /* } */
       }
    }
@@ -1039,6 +1105,14 @@ tu_disable_lrz(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
    }
 
    tu6_emit_lrz_buffer<CHIP>(cs, image);
+
+   /* BR runs this after waiting for BV, and the LRZ resource on the BR
+    * resource list keeps BV of later render passes from using this image's
+    * LRZ until BR is done here, so BR can write both selectors.
+    */
+   if (p_atomic_xchg(&image->lrz_cur_buffer_init_pending, 0))
+      tu_lrz_emit_init_cur_buffers<CHIP>(cmd, cs, image);
+
    tu6_disable_lrz_via_depth_view<CHIP>(cmd, cs);
 
    if (CHIP >= A7XX) {

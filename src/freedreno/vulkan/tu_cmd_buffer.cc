@@ -3365,7 +3365,10 @@ tu7_emit_concurrent_binning_sysmem(struct tu_cmd_buffer *cmd,
     * It does everything in IB1 because from testing the CB logic hangs in IB2.
     */
 
-   struct tu_cs_patchable_state cb_state = tu_cs_patchable_start(cs, 128);
+   /* +48 dwords: first-use LRZ selector writes (8 per slice, up to 4 slices),
+    * tu_lrz_emit_init_cur_buffers().
+    */
+   struct tu_cs_patchable_state cb_state = tu_cs_patchable_start(cs, 176);
 
    /* It seems that for sysmem render passes we have to use BV to clear LRZ
     * before the renderpass. Otherwise the clear doesn't become visible to
@@ -3397,7 +3400,7 @@ tu7_emit_concurrent_binning_sysmem(struct tu_cmd_buffer *cmd,
    }
    tu_cs_patchable_end(cs, false, &cb_state);
 
-   struct tu_cs_patchable_state no_cb_state = tu_cs_patchable_start(cs, 64);
+   struct tu_cs_patchable_state no_cb_state = tu_cs_patchable_start(cs, 112);
    {
       tu_cs_emit_pkt7(cs, CP_THREAD_CONTROL, 1);
       tu_cs_emit(cs, CP_THREAD_CONTROL_0_THREAD(CP_SET_THREAD_BR) |

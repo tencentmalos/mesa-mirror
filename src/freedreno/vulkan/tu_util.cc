@@ -61,6 +61,7 @@ static const struct debug_control tu_debug_options[] = {
    { "kgsl_preempt_rb", TU_DEBUG_KGSL_PREEMPT_RB },
    { "kgsl_preempt_fg", TU_DEBUG_KGSL_PREEMPT_FG },
    { "cmd_no_preempt", TU_DEBUG_CMD_NO_PREEMPT },
+   { "lrznoselinit", TU_DEBUG_LRZ_NO_SEL_INIT },
    { "nocsreemit", TU_DEBUG_NO_CS_REEMIT },
    { "cs_recycle", TU_DEBUG_CS_RECYCLE },
    { "cs_dsb", TU_DEBUG_CS_DSB },

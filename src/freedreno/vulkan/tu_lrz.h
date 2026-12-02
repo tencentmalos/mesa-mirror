@@ -50,6 +50,14 @@ struct tu_lrz_state
 
    bool store : 1;
 
+   /* Whether this render pass is the first LRZ use of the image and has to
+    * write the LRZ current-buffer selectors, decided once per render pass
+    * because the sysmem begin sequence is emitted twice (with and without
+    * concurrent binning).
+    */
+   bool init_cur_buffers : 1;
+   bool init_cur_buffers_decided : 1;
+
    enum tu_lrz_direction prev_direction;
 };
 

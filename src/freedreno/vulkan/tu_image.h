@@ -40,6 +40,11 @@ struct tu_image
 
    struct fdl_lrz_layout lrz_layout;
 
+   /* A8XX: nonzero until the first LRZ use of the image has written the BV
+    * and BR LRZ current-buffer selectors, see tu_lrz_init_cur_buffers().
+    */
+   uint32_t lrz_cur_buffer_init_pending;
+
    /* Maximum width/height of tiles for use with this image, or ~0 if no constraints. */
    uint32_t max_tile_w_constraint_fdm;
    uint32_t max_tile_h_constraint_fdm;
