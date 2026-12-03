@@ -5965,7 +5965,13 @@ tu_load_gmem_attachment(struct tu_cmd_buffer *cmd,
    if (cond_exec)
       tu_begin_load_store_cond_exec(cmd, cs, true);
    const unsigned load_stage = vk_format_is_depth_or_stencil(attachment->format) ? 12 : 2;
-   tu_pil_stage_boundary(cmd, cs, load_stage, false);
+   /* PIL stages do not nest. Only the loads at the start of draw_cs are
+    * stages of their own; a reload after a GMEM resolve in tile_store_cs is
+    * part of the store stage.
+    */
+   const bool pil_load = cs == &cmd->draw_cs;
+   if (pil_load)
+      tu_pil_stage_boundary(cmd, cs, load_stage, false);
 
    if (TU_DEBUG(3D_LOAD) ||
        cmd->state.pass->has_fdm ||
@@ -5990,7 +5996,8 @@ tu_load_gmem_attachment(struct tu_cmd_buffer *cmd,
                             BLIT_EVENT_LOAD, per_layer_render_area, true, true);
    }
 
-   tu_pil_stage_boundary(cmd, cs, load_stage, true);
+   if (pil_load)
+      tu_pil_stage_boundary(cmd, cs, load_stage, true);
    if (cond_exec)
       tu_end_load_store_cond_exec(cmd, cs, true);
 

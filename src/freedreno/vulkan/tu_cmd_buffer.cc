@@ -3903,7 +3903,9 @@ tu6_render_tile(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
    if (cmd->state.prim_generated_query_running_before_rp)
       tu_emit_event_write<CHIP>(cmd, cs, FD_STOP_PRIMITIVE_CTRS);
 
-   tu_pil_stage_boundary(cmd, cs, 3, false);
+   /* draw_cs may begin Render itself, after the GMEM loads. */
+   if (!cmd->state.rp.pil_render_in_draw_cs)
+      tu_pil_stage_boundary(cmd, cs, 3, false);
    tu_cs_emit_call(cs, &cmd->draw_cs);
    tu_pil_stage_boundary(cmd, cs, 3, true);
 
@@ -6566,6 +6568,7 @@ tu_render_pass_state_merge(struct tu_cmd_buffer *cmd, const struct tu_render_pas
    dst->shared_viewport |= src->shared_viewport;
    dst->read_only_input_attachments |= src->read_only_input_attachments;
    dst->input_attachment_read_barrier |= src->input_attachment_read_barrier;
+   dst->pil_render_in_draw_cs |= src->pil_render_in_draw_cs;
 
    dst->drawcall_bandwidth_per_sample_sum +=
       src->drawcall_bandwidth_per_sample_sum;
@@ -7118,6 +7121,9 @@ tu_emit_subpass_begin_gmem(struct tu_cmd_buffer *cmd, struct tu_resolve_group *r
          }
       }
    }
+
+   if (tu_pil_gmem_render_begin(cmd, cs))
+      cmd->state.rp.pil_render_in_draw_cs = true;
 
    tu_cond_exec_end(cs); /* CP_COND_EXEC_0_RENDER_MODE_GMEM */
 

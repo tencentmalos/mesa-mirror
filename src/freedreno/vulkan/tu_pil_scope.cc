@@ -202,6 +202,9 @@ void
 tu_pil_init(tu_device *dev)
 {
    dev->pil_scope = new (std::nothrow) tu_pil_state();
+   if (TU_DEBUG(PIL_NESTED_LOADS))
+      mesa_logi("PIL: GMEM loads are recorded inside the Render stage of each "
+                "bin (TU_DEBUG=pilnestedloads)");
 }
 
 /* Keep outstanding references on a failed PUT, so that disable can retry. */
@@ -930,6 +933,27 @@ tu_pil_stage_boundary(tu_cmd_buffer *cmd, tu_cs *cs, unsigned stage, bool end)
    restart_stopped_scope(cmd, cs);
    const uint32_t event = end ? 2 : 1;
    scope_marker(cs, (stage << 16) | event, 1);
+}
+
+/* shadPS4 RenderDoc for Pico profiling (Odin3, A830). Turnip records the GMEM
+ * loads of a render pass at the start of draw_cs, inside its GMEM-only block.
+ * With the Render markers around the call of draw_cs, a bin therefore emitted
+ * Render begin, the load stages, then Render end. PIL does not nest stages:
+ * in GoW4 title-menu replays every bin with a GMEM load (292 of 292) reported
+ * the loads and the store but no Render stage, so the bin's draw time was in
+ * no stage. Begin Render in that GMEM-only block instead, after the loads,
+ * so that a bin reads Load, Render, Store. The sysmem and binning
+ * executions of draw_cs skip the block. Returns whether the marker was
+ * recorded; then the tile does not begin Render itself.
+ * TU_DEBUG=pilnestedloads restores the old order for comparison. */
+bool
+tu_pil_gmem_render_begin(tu_cmd_buffer *cmd, tu_cs *cs)
+{
+   if (!cmd->pil_context_active || !cmd->pil_sdk_draws || !cmd->pil_stages ||
+       !stage_surface_supported(cmd) || TU_DEBUG(PIL_NESTED_LOADS))
+      return false;
+   tu_pil_stage_boundary(cmd, cs, 3, false);
+   return true;
 }
 
 /* The always-write mailbox takes pairs in reverse dword order. */

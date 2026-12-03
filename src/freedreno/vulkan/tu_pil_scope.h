@@ -22,6 +22,7 @@ enum tu_pil_external_stage {
    TU_PIL_STAGE_DISPATCH = 11,
 };
 void tu_pil_stage_boundary(tu_cmd_buffer *cmd, tu_cs *cs, unsigned stage, bool end);
+bool tu_pil_gmem_render_begin(tu_cmd_buffer *cmd, tu_cs *cs);
 void tu_pil_bin(tu_cmd_buffer *cmd, tu_cs *cs, uint32_t x, uint32_t y, VkExtent2D bins);
 void tu_pil_surface(tu_cmd_buffer *cmd, tu_cs *cs, bool gmem, bool hw_binning,
                     uint32_t tiles, VkExtent2D tile_size);

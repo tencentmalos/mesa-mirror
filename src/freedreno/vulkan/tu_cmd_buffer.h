@@ -360,6 +360,11 @@ struct tu_render_pass_state
     */
    bool read_only_input_attachments;
 
+   /* PIL rendering stages: draw_cs begins the Render stage of each GMEM bin
+    * after the attachment loads, see tu_pil_gmem_render_begin().
+    */
+   bool pil_render_in_draw_cs;
+
    uint32_t drawcall_count;
 
    /* A calculated "draw cost" value for renderpass, which tries to
