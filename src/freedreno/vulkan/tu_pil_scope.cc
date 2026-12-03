@@ -202,6 +202,9 @@ void
 tu_pil_init(tu_device *dev)
 {
    dev->pil_scope = new (std::nothrow) tu_pil_state();
+   if (TU_DEBUG(PIL_NO_BV_SURFACES))
+      mesa_logi("PIL: surfaces are described on BR only "
+                "(TU_DEBUG=pilnobvsurfaces)");
    if (TU_DEBUG(PIL_TS_LAST_BIN))
       mesa_logi("PIL: timestamps in GMEM render passes keep the last bin's "
                 "value (TU_DEBUG=piltslastbin)");
@@ -979,6 +982,47 @@ tu_pil_bin_timestamps(const tu_cmd_buffer *cmd)
           !TU_DEBUG(PIL_TS_LAST_BIN);
 }
 
+/* shadPS4 RenderDoc for Pico profiling (Odin3, A830). Concurrent binning
+ * (TU_DEBUG=forcecb; upstream leaves it off) runs the binning pass on BV, so
+ * its stage and draw records land in the BV record stream. Only an instance
+ * that allows concurrent binning brings BV into the PIL scope; otherwise BV
+ * has nothing to record and the scope stays on BR, as before. */
+static bool
+tu_pil_bv_scope(const tu_cmd_buffer *cmd)
+{
+   return cmd->device->physical_device->info->chip >= 7 &&
+          cmd->device->instance->drirc.perf.allow_concurrent_binning;
+}
+
+/* PIL (libQProfilerInterface.so of RenderDoc for Pico 2026.8) keeps what it
+ * parses per "marker buffer type": the {5, 6, submission, 33, type, 1} marker
+ * that pack_v33() writes at the start of each stream selects it, 0 for the BR
+ * stream and 1 for the BV stream. After a command buffer it pairs the n-th
+ * surface of type 0 with the n-th surface of type 1; the stages of that type
+ * 1 surface become the type 0 surface's concurrentBinningData, which stays
+ * null when the type 1 surface has no stage. So BV needs a surface packet for
+ * every surface that BR describes, in the same order, see tu_pil_surface().
+ * With surfaces on BR only, PIL had no type 1 surface to give the BV Binning
+ * stages to and reported no concurrent binning (GoW4 title-menu replays).
+ *
+ * Only the rendering stages trace gets them. A drawcall trace builds its
+ * rows from the BR stream alone and has no use for BV surfaces, and there
+ * they do harm: BV writes the packet while BR samples its draws, and with a
+ * metric that takes many records per sample (Fragment Instructions, 40 per
+ * sample in the 531-draw command buffer) the BV stream lost the middle pairs
+ * of one surface packet in every replay. PIL then failed to parse the
+ * command buffer ("Invalid packet data type") and returned none of its 422
+ * rows; without BV surfaces all of them came back.
+ * TU_DEBUG=pilnobvsurfaces leaves the surfaces off BV for comparison. */
+static bool
+tu_pil_bv_surfaces(const tu_cmd_buffer *cmd)
+{
+   if (!cmd->pil_stages || !tu_pil_bv_scope(cmd) || TU_DEBUG(PIL_NO_BV_SURFACES))
+      return false;
+   mesa_logi_once("PIL: surfaces are described on BV too, for concurrent binning");
+   return true;
+}
+
 /* The always-write mailbox takes pairs in reverse dword order. */
 template <size_t N> static void
 scope_data_packet(tu_cs *cs, const uint32_t (&words)[N])
@@ -1088,12 +1132,34 @@ tu_pil_surface(tu_cmd_buffer *cmd, tu_cs *cs, bool gmem, bool hw_binning,
       uint32_t(cb), uint32_t(cb >> 32), uint32_t(render_pass), uint32_t(render_pass >> 32),
       loads | (stores << 16), 0,
    };
-   VkResult result = tu_cs_reserve_space(cs, ARRAY_SIZE(words) * 2);
+   if (!tu_pil_bv_surfaces(cmd)) {
+      VkResult result = tu_cs_reserve_space(cs, ARRAY_SIZE(words) * 2);
+      if (result != VK_SUCCESS) {
+         vk_command_buffer_set_error(&cmd->vk, result);
+         return;
+      }
+      scope_data_packet(cs, words);
+      return;
+   }
+   /* Every surface needs its BV counterpart, in the same order, whether or not
+    * this pass bins on BV (see tu_pil_bv_surfaces()). Describe it to both CPs
+    * here, before the pass decides on concurrent binning, so that the BV
+    * Binning stage follows it. Outside the render pass sections that need
+    * BOTH, Turnip keeps BR selected (patched at submit, see
+    * tu7_set_thread_br_patchpoint()); restore that. */
+   VkResult result = tu_cs_reserve_space(cs, 2 * (ARRAY_SIZE(words) * 2 + 4) + 4);
    if (result != VK_SUCCESS) {
       vk_command_buffer_set_error(&cmd->vk, result);
       return;
    }
-   scope_data_packet(cs, words);
+   tu7_thread_control(cs, CP_SET_THREAD_BOTH);
+   for (unsigned pipe = 0; pipe < 2; pipe++) {
+      tu_cond_exec_start(cs, CP_COND_REG_EXEC_0_MODE(THREAD_MODE) |
+                             (pipe ? CP_COND_REG_EXEC_0_BV : CP_COND_REG_EXEC_0_BR));
+      scope_data_packet(cs, words);
+      tu_cond_exec_end(cs);
+   }
+   tu7_set_thread_br_patchpoint(cmd, cs, cmd->state.renderpass_cb_disabled);
 }
 
 static void
@@ -1319,8 +1385,12 @@ emit_vertex_config(tu_cs *cs, const scope_binding *item)
    tu_cs_emit(cs, 2);
 }
 
+/* stop_producer: write the two DBGC scoping commands (0x754, 0x7d5) that stop
+ * the producer both CPs share. The command stream's final stop leaves that to
+ * BR, after BV has drained its stream, see scope_context_boundary(). */
 static void
-stop_vertex_scope(tu_cs *cs, uint64_t cursor, bool final, bool command_marker = true)
+stop_vertex_scope(tu_cs *cs, uint64_t cursor, bool final, bool command_marker = true,
+                  bool stop_producer = true)
 {
    if (command_marker)
       scope_marker(cs, 0x70001, 1);
@@ -1333,8 +1403,10 @@ stop_vertex_scope(tu_cs *cs, uint64_t cursor, bool final, bool command_marker = 
    tu_cs_emit_pkt7(cs, CP_SCOPE_CNTL, 1);
    tu_cs_emit(cs, a830_drain);
    scope_cursor(cs, false, cursor);
-   scope_reg(cs, 0x754, 1);
-   scope_reg(cs, 0x7d5, 1);
+   if (stop_producer) {
+      scope_reg(cs, 0x754, 1);
+      scope_reg(cs, 0x7d5, 1);
+   }
 }
 
 static tu_cs_entry
@@ -1413,14 +1485,51 @@ scope_context_boundary(tu_cmd_buffer *cmd, scope_binding *item, bool end,
       }
       tu_cs_emit_pkt7(cs, CP_WAIT_MEM_WRITES, 0);
    }
-   // A serial pass has no BV work. Starting its BV monitor unconditionally
-   // lets BV reach the shared scope shutdown while BR is rendering the tile.
-   // Use the same submit-time thread selection as the surrounding commands.
-   if (cmd->device->pil_scope->sdk)
-      tu7_set_thread_both_patchpoint(cmd, cs);
-   else
+   const bool bv_scope = tu_pil_bv_scope(cmd);
+   if (!bv_scope) {
+      // A serial pass has no BV work. Starting its BV monitor unconditionally
+      // lets BV reach the shared scope shutdown while BR is rendering the tile.
+      // Use the same submit-time thread selection as the surrounding commands.
+      if (cmd->device->pil_scope->sdk)
+         tu7_set_thread_both_patchpoint(cmd, cs);
+      else
+         tu7_thread_control(cs, CP_SET_THREAD_BOTH);
+   } else {
+      /* With concurrent binning allowed, both pipes run the scope of every
+       * command buffer: whether a pass bins on BV is only decided at submit
+       * (resolve_cb_control_patchpoints()), and the submit-time selection
+       * above resolves differently at the start and at the end. In GoW4
+       * title-menu replays with TU_DEBUG=forcecb the command buffer whose
+       * first pass bins on BV started the BV scope and never ended it (no
+       * concurrent binning pass follows the end), which left the BV record
+       * count at its UINT32_MAX sentinel: pack_v33() dropped every result of
+       * that command buffer and PIL reported it as not instrumented.
+       *
+       * The two pipes must not end the scope at the same time: BR stops the
+       * producer that both share, and with both ends running after a single
+       * synchronization the GPU hung in the same replays (KGSL "gpu timeout",
+       * BV still busy after its end while BR had gone on to the next command
+       * buffer). So the end synchronizes the pipes (CP_THREAD_CONTROL
+       * SYNC_THREADS, as KGSL uses it around a page table switch), lets BV
+       * alone drain its stream, synchronizes again, and only then lets BR
+       * drain its own and stop the producer. */
       tu7_thread_control(cs, CP_SET_THREAD_BOTH);
-   for (unsigned pipe = 0; pipe < 2; pipe++) {
+      if (end) {
+         tu_cs_emit_wfi(cs);
+         tu_cs_emit_pkt7(cs, CP_THREAD_CONTROL, 1);
+         tu_cs_emit(cs, CP_THREAD_CONTROL_0_THREAD(CP_SET_THREAD_BR) |
+                        CP_THREAD_CONTROL_0_SYNC_THREADS);
+         tu7_thread_control(cs, CP_SET_THREAD_BV);
+      }
+   }
+   for (unsigned i = 0; i < 2; i++) {
+      // The serialized end runs BV first.
+      const unsigned pipe = (bv_scope && end) ? 1 - i : i;
+      if (bv_scope && end && pipe == 0) {
+         tu_cs_emit_pkt7(cs, CP_THREAD_CONTROL, 1);
+         tu_cs_emit(cs, CP_THREAD_CONTROL_0_THREAD(CP_SET_THREAD_BR) |
+                        CP_THREAD_CONTROL_0_SYNC_THREADS);
+      }
       const uint64_t saved = item->source_iova + item->saved + 4 * pipe;
       const uint64_t final = item->source_iova + item->layout.streams[pipe].status_offset + 8;
       tu_cond_exec_start(cs, CP_COND_REG_EXEC_0_MODE(THREAD_MODE) |
@@ -1434,7 +1543,8 @@ scope_context_boundary(tu_cmd_buffer *cmd, scope_binding *item, bool end,
       } else if (end) {
          if (item->kind == scope_kind::command && cmd->device->pil_scope->sdk)
             command_identity(cs, cmd, true);
-         stop_vertex_scope(cs, final, true, item->kind == scope_kind::command && !cmd->device->pil_scope->sdk);
+         stop_vertex_scope(cs, final, true, item->kind == scope_kind::command && !cmd->device->pil_scope->sdk,
+                           !bv_scope || pipe == 0);
          store_word(cs, item->source_iova + item->saved + 32 + 4 * pipe, 1);
       }
       for (unsigned away = 0; away < 2; away++)

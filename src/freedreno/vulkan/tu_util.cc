@@ -77,6 +77,7 @@ static const struct debug_control tu_debug_options[] = {
    { "pilnestedloads", TU_DEBUG_PIL_NESTED_LOADS },
    { "pil_readback", TU_DEBUG_PIL_READBACK },
    { "piltslastbin", TU_DEBUG_PIL_TS_LAST_BIN },
+   { "pilnobvsurfaces", TU_DEBUG_PIL_NO_BV_SURFACES },
    { NULL, 0 }
 };
 
