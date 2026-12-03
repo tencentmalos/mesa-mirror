@@ -732,6 +732,11 @@ struct tu_dde_touch {
    uint32_t pending_capacity;
 };
 
+/* A bin-summed timestamp query: its result and its current bin's value. */
+struct tu_pil_bin_timestamp {
+   uint64_t result, bin;
+};
+
 struct tu_cmd_buffer
 {
    struct vk_command_buffer vk;
@@ -784,6 +789,12 @@ struct tu_cmd_buffer
 
    void *patchpoints_ctx;
    struct util_dynarray fdm_bin_patchpoints;
+
+   /* Timestamp queries of the current render pass that add up their time
+    * over the GMEM bins (struct tu_pil_bin_timestamp), see
+    * tu_pil_bin_timestamps().
+    */
+   struct util_dynarray pil_bin_timestamps;
 
    struct tu_vis_stream_patchpoint vis_stream_count_patchpoint;
    struct util_dynarray vis_stream_patchpoints;

@@ -290,6 +290,11 @@ struct tu6_global
    uint64_t preemption_latency_cmp_scratch;
    uint64_t zero_64b;
 
+   /* Bin-summed timestamps of RenderDoc profiling replays, see
+    * tu_pil_bin_timestamps(): the start of the current bin.
+    */
+   uint64_t pil_bin_start;
+
    struct bcolor_entry bcolor_builtin[TU_BORDER_COLOR_BUILTIN];
    struct bcolor_entry bcolor[];
 };

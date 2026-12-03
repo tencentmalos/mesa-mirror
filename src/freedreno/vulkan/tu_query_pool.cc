@@ -23,6 +23,7 @@
 #include "tu_cmd_buffer.h"
 #include "tu_cs.h"
 #include "tu_device.h"
+#include "tu_pil_scope.h"
 #include "tu_rmv.h"
 
 #define NSEC_PER_SEC 1000000000ull
@@ -58,6 +59,10 @@ struct alignas(8) occlusion_query_slot {
 struct alignas(8) timestamp_query_slot {
    struct query_slot common;
    uint64_t result;
+   /* The current bin's timestamp, for bin-summed timestamps (see
+    * tu_pil_bin_timestamps()).
+    */
+   uint64_t bin;
 } PACKED;
 
 struct alignas(8) primitive_slot_value {
@@ -2145,7 +2150,40 @@ tu_CmdWriteTimestamp2(VkCommandBuffer commandBuffer,
       emit_counter_barrier<CHIP>(cs);
    }
 
-   cs->reg_to_mem(query_result_iova(pool, query, uint64_t, 0), CP_ALWAYS_ON_COUNTER(CHIP));
+   const uint64_t result_iova = query_result_iova(pool, query, uint64_t, 0);
+   if (tu_pil_bin_timestamps(cmd)) {
+      /* A RenderDoc profiling replay times each draw with a pair of
+       * timestamps. Add their time over the GMEM bins instead of keeping
+       * the last bin's: result = pass start + sum over the bins of (time
+       * in the bin - bin start), see tu_pil_bin_timestamps_begin(). The
+       * difference of two such timestamps is the time between them summed
+       * over the bins. Here a bin only stores its time, as the original
+       * write does, so the time between two timestamps is not lengthened.
+       * The binning pass stores nothing.
+       */
+      VkResult rc = tu_cs_reserve_space(cs, 16);
+      if (rc != VK_SUCCESS) {
+         vk_command_buffer_set_error(&cmd->vk, rc);
+         return;
+      }
+      const struct tu_pil_bin_timestamp ts = {
+         .result = result_iova,
+         .bin = query_iova(struct timestamp_query_slot, pool, query, bin),
+      };
+      util_dynarray_append(&cmd->pil_bin_timestamps, ts);
+
+      tu_cond_exec_start(cs, CP_COND_REG_EXEC_0_MODE(RENDER_MODE) |
+                             CP_COND_REG_EXEC_0_SYSMEM);
+      cs->reg_to_mem(result_iova, CP_ALWAYS_ON_COUNTER(CHIP));
+      tu_cond_exec_end(cs);
+
+      tu_cond_exec_start(cs, CP_COND_REG_EXEC_0_MODE(RENDER_MODE) |
+                             CP_COND_REG_EXEC_0_GMEM);
+      cs->reg_to_mem(ts.bin, CP_ALWAYS_ON_COUNTER(CHIP));
+      tu_cond_exec_end(cs);
+   } else {
+      cs->reg_to_mem(result_iova, CP_ALWAYS_ON_COUNTER(CHIP));
+   }
 
    /* Only flag availability once the entire renderpass is done, similar to
     * the begin/end path.

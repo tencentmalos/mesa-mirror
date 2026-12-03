@@ -94,6 +94,7 @@ enum tu_debug_flags : uint64_t
    TU_DEBUG_RO_ALIGN_64K             = BITFIELD64_BIT(55),
    TU_DEBUG_PIL_NESTED_LOADS         = BITFIELD64_BIT(56),
    TU_DEBUG_PIL_READBACK             = BITFIELD64_BIT(57),
+   TU_DEBUG_PIL_TS_LAST_BIN          = BITFIELD64_BIT(58),
 };
 
 struct tu_env {

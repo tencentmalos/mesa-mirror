@@ -202,6 +202,9 @@ void
 tu_pil_init(tu_device *dev)
 {
    dev->pil_scope = new (std::nothrow) tu_pil_state();
+   if (TU_DEBUG(PIL_TS_LAST_BIN))
+      mesa_logi("PIL: timestamps in GMEM render passes keep the last bin's "
+                "value (TU_DEBUG=piltslastbin)");
    if (TU_DEBUG(PIL_NESTED_LOADS))
       mesa_logi("PIL: GMEM loads are recorded inside the Render stage of each "
                 "bin (TU_DEBUG=pilnestedloads)");
@@ -954,6 +957,26 @@ tu_pil_gmem_render_begin(tu_cmd_buffer *cmd, tu_cs *cs)
       return false;
    tu_pil_stage_boundary(cmd, cs, 3, false);
    return true;
+}
+
+/* shadPS4 RenderDoc for Pico profiling (Odin3, A830). RenderDoc's per-draw
+ * GPU Duration (renderdoccmd analyze stages --draw-timing, counters 1) brackets
+ * every draw with a pair of timestamp queries. Turnip writes a timestamp of a
+ * render pass in draw_cs, so in GMEM it is written in every bin and the query
+ * keeps the last bin's value: in GoW4 title-menu replays a draw's time was its
+ * time in the last bin only (one 14-bin pass summed to 114 us of draws against
+ * 579 us in u_trace, with 0.2 us of draws in its last bin). In the replays
+ * that load PIL (TU_DEBUG=pil_readback), add the time over the bins instead.
+ * Only for timestamps that the primary itself records in a render pass that
+ * it renders: a secondary's or a suspended pass's tiles are emitted elsewhere.
+ * TU_DEBUG=piltslastbin keeps the last bin's value for comparison. */
+bool
+tu_pil_bin_timestamps(const tu_cmd_buffer *cmd)
+{
+   return cmd->device->pil_scope && cmd->state.pass &&
+          cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
+          !cmd->state.suspending && !cmd->state.resuming &&
+          !TU_DEBUG(PIL_TS_LAST_BIN);
 }
 
 /* The always-write mailbox takes pairs in reverse dword order. */

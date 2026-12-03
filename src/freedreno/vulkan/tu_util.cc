@@ -76,6 +76,7 @@ static const struct debug_control tu_debug_options[] = {
    { "roalign64k", TU_DEBUG_RO_ALIGN_64K },
    { "pilnestedloads", TU_DEBUG_PIL_NESTED_LOADS },
    { "pil_readback", TU_DEBUG_PIL_READBACK },
+   { "piltslastbin", TU_DEBUG_PIL_TS_LAST_BIN },
    { NULL, 0 }
 };
 

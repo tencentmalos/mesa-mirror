@@ -3878,6 +3878,54 @@ tu6_tile_render_begin(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
    tu_cs_sanity_check(cs);
 }
 
+/* Bin-summed timestamps (tu_pil_bin_timestamps()). In draw_cs a timestamp
+ * of a GMEM pass only stores the time in the query's bin slot. Before each
+ * bin the bin slots are set to the bin's start, and after it each result
+ * adds bin slot - bin start. A timestamp that the bin skips, for instance
+ * after the IB2 early return past the last visible draw, adds nothing.
+ * This work is outside the time between any two timestamps of the pass.
+ */
+template <chip CHIP>
+static void
+tu_pil_bin_timestamps_begin(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
+{
+   if (!cmd->pil_bin_timestamps.size)
+      return;
+   const uint64_t start = global_iova(cmd, pil_bin_start);
+   cs->reg_to_mem(start, CP_ALWAYS_ON_COUNTER(CHIP));
+   bool first = true;
+   util_dynarray_foreach (&cmd->pil_bin_timestamps, struct tu_pil_bin_timestamp, ts) {
+      tu_cs_emit_pkt7(cs, CP_MEM_TO_MEM, 5);
+      tu_cs_emit(cs, (first ? CP_MEM_TO_MEM_0_WAIT_FOR_MEM_WRITES : 0) |
+                     CP_MEM_TO_MEM_0_DOUBLE);
+      tu_cs_emit_qw(cs, ts->bin);
+      tu_cs_emit_qw(cs, start);
+      first = false;
+   }
+   tu_cs_emit_pkt7(cs, CP_WAIT_MEM_WRITES, 0);
+}
+
+static void
+tu_pil_bin_timestamps_end(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
+{
+   if (!cmd->pil_bin_timestamps.size)
+      return;
+   const uint64_t start = global_iova(cmd, pil_bin_start);
+   bool first = true;
+   util_dynarray_foreach (&cmd->pil_bin_timestamps, struct tu_pil_bin_timestamp, ts) {
+      /* result (dst) = result (srcA) + bin (srcB) - bin start (srcC) */
+      tu_cs_emit_pkt7(cs, CP_MEM_TO_MEM, 9);
+      tu_cs_emit(cs, (first ? CP_MEM_TO_MEM_0_WAIT_FOR_MEM_WRITES : 0) |
+                     CP_MEM_TO_MEM_0_DOUBLE | CP_MEM_TO_MEM_0_NEG_C);
+      tu_cs_emit_qw(cs, ts->result);
+      tu_cs_emit_qw(cs, ts->result);
+      tu_cs_emit_qw(cs, ts->bin);
+      tu_cs_emit_qw(cs, start);
+      first = false;
+   }
+   tu_cs_emit_pkt7(cs, CP_WAIT_MEM_WRITES, 0);
+}
+
 template <chip CHIP>
 static void
 tu6_render_tile(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
@@ -3906,8 +3954,10 @@ tu6_render_tile(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
    /* draw_cs may begin Render itself, after the GMEM loads. */
    if (!cmd->state.rp.pil_render_in_draw_cs)
       tu_pil_stage_boundary(cmd, cs, 3, false);
+   tu_pil_bin_timestamps_begin<CHIP>(cmd, cs);
    tu_cs_emit_call(cs, &cmd->draw_cs);
    tu_pil_stage_boundary(cmd, cs, 3, true);
+   tu_pil_bin_timestamps_end(cmd, cs);
 
    if (cmd->state.prim_generated_query_running_before_rp)
       tu_emit_event_write<CHIP>(cmd, cs, FD_START_PRIMITIVE_CTRS);
@@ -4158,6 +4208,24 @@ tu_cmd_render_tiles(struct tu_cmd_buffer *cmd,
 
    tu6_tile_render_begin<CHIP>(cmd, &cmd->cs, rp_ctx, fdm_offsets);
 
+   /* The bin-summed timestamps of this pass start at the time the bins
+    * start; each bin then adds the time from its start to the timestamp.
+    */
+   if (cmd->pil_bin_timestamps.size) {
+      const uint64_t start = global_iova(cmd, pil_bin_start);
+      cmd->cs.reg_to_mem(start, CP_ALWAYS_ON_COUNTER(CHIP));
+      bool first = true;
+      util_dynarray_foreach (&cmd->pil_bin_timestamps, struct tu_pil_bin_timestamp, ts) {
+         tu_cs_emit_pkt7(&cmd->cs, CP_MEM_TO_MEM, 5);
+         tu_cs_emit(&cmd->cs, (first ? CP_MEM_TO_MEM_0_WAIT_FOR_MEM_WRITES : 0) |
+                              CP_MEM_TO_MEM_0_DOUBLE);
+         tu_cs_emit_qw(&cmd->cs, ts->result);
+         tu_cs_emit_qw(&cmd->cs, start);
+         first = false;
+      }
+      tu_cs_emit_pkt7(&cmd->cs, CP_WAIT_MEM_WRITES, 0);
+   }
+
 #ifdef HAVE_PERFETTO
    const unsigned views = tu_fdm_num_layers(cmd);
    const int tile_count = vsc->tile_count.height * vsc->tile_count.width;
@@ -4339,6 +4407,7 @@ static void tu_reset_render_pass(struct tu_cmd_buffer *cmd_buffer)
 
    /* Patchpoints have been executed */
    util_dynarray_clear(&cmd_buffer->fdm_bin_patchpoints);
+   util_dynarray_clear(&cmd_buffer->pil_bin_timestamps);
    ralloc_free(cmd_buffer->patchpoints_ctx);
    cmd_buffer->patchpoints_ctx = NULL;
 
@@ -4483,6 +4552,7 @@ tu_cmd_buffer_destroy(struct vk_command_buffer *vk_cmd_buffer)
    ralloc_free(cmd_buffer->pre_chain.patchpoints_ctx);
    util_dynarray_fini(&cmd_buffer->fdm_bin_patchpoints);
    util_dynarray_fini(&cmd_buffer->pre_chain.fdm_bin_patchpoints);
+   util_dynarray_fini(&cmd_buffer->pil_bin_timestamps);
    util_dynarray_fini(&cmd_buffer->vis_stream_patchpoints);
    util_dynarray_fini(&cmd_buffer->cb_control_points);
 
@@ -4595,6 +4665,7 @@ tu_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer,
    cmd_buffer->pre_chain.patchpoints_ctx = NULL;
    util_dynarray_clear(&cmd_buffer->fdm_bin_patchpoints);
    util_dynarray_clear(&cmd_buffer->pre_chain.fdm_bin_patchpoints);
+   util_dynarray_clear(&cmd_buffer->pil_bin_timestamps);
    util_dynarray_clear(&cmd_buffer->vis_stream_patchpoints);
    util_dynarray_clear(&cmd_buffer->cb_control_points);
 
