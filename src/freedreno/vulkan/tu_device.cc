@@ -2010,6 +2010,23 @@ tu_init_dri_options(struct tu_instance *instance)
       instance->drirc.perf.allow_concurrent_binning = false;
    if (TU_DEBUG(FORCE_CONCURRENT_BINNING))
       instance->drirc.perf.allow_concurrent_binning = true;
+
+   /* shadPS4 RenderDoc for Pico profiling (Odin3, A830). Concurrent binning
+    * runs the binning pass on BV, so PIL only sees it when BV joins the PIL
+    * scope (tu_pil_bv_scope()). That path is not reliable yet: on a God of
+    * War 4 frame captured 2026-12-04 the rendering stages trace killed the
+    * replay service with a null dereference inside libQProfilerInterface.so
+    * and the drawcall trace lost the device to a GMU preemption fault, while
+    * the same driver and APK had traced an earlier frame eight times without
+    * either. A process profiling with PIL therefore bins serially, as it did
+    * before the BV scope existed; TU_DEBUG=pilcb takes the BV path instead.
+    * Nothing changes for a process that does not load PIL. */
+   if (TU_DEBUG_START(PIL_READBACK) && !TU_DEBUG(PIL_CONCURRENT_BINNING) &&
+       instance->drirc.perf.allow_concurrent_binning) {
+      instance->drirc.perf.allow_concurrent_binning = false;
+      mesa_logi_once("PIL: binning serially while profiling, concurrent "
+                     "binning is off (TU_DEBUG=pilcb keeps it on)");
+   }
 }
 
 static uint32_t instance_count = 0;
