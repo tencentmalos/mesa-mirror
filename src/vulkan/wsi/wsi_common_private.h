@@ -50,6 +50,7 @@ enum wsi_image_type {
    WSI_IMAGE_TYPE_DXGI,
    WSI_IMAGE_TYPE_METAL,
    WSI_IMAGE_TYPE_ANDROID,
+   WSI_IMAGE_TYPE_XRGAME_HOST,
 };
 
 struct wsi_base_image_params {
@@ -446,6 +447,13 @@ VkResult
 wsi_x11_configure_android_image(const struct wsi_swapchain *chain,
                                 const VkSwapchainCreateInfoKHR *info,
                                 struct wsi_image_info *image_info);
+#endif
+#if !defined(__ANDROID__) && defined(VK_USE_PLATFORM_XCB_KHR)
+/* SteamPSP: images allocated by the host display; see wsi_common_x11_host.inc. */
+VkResult
+wsi_x11_configure_host_image(const struct wsi_swapchain *chain,
+                             const VkSwapchainCreateInfoKHR *info,
+                             struct wsi_image_info *image_info);
 #endif
 
 void

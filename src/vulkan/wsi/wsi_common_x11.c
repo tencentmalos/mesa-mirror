@@ -72,6 +72,12 @@
 #include "wsi_common_entrypoints.h"
 #include "wsi_common_private.h"
 #include "wsi_common_queue.h"
+
+#ifndef __ANDROID__
+/* SteamPSP's glibc client driver is Turnip for KGSL only, so HAVE_X11_DRM is
+ * off; its host presentation uses the Present paths that Android also uses. */
+#define XRGAME_X11_HOST 1
+#endif
 #include "loader/loader_dri_helper_screen.h"
 
 #ifdef HAVE_SYS_SHM_H
@@ -652,6 +658,17 @@ visual_supported(xcb_visualtype_t *visual)
           visual->_class == XCB_VISUAL_CLASS_DIRECT_COLOR;
 }
 
+#ifdef XRGAME_X11_HOST
+/* SteamPSP: the display that presents for every surface, or NULL. A surface
+ * server without DRI3 is supported then; see wsi_common_x11_host.inc. */
+static const char *
+x11_host_display(void)
+{
+   const char *name = getenv("XRGAME_X11_HOST_DISPLAY");
+   return name && name[0] ? name : NULL;
+}
+#endif
+
 VKAPI_ATTR VkBool32 VKAPI_CALL
 wsi_GetPhysicalDeviceXcbPresentationSupportKHR(VkPhysicalDevice physicalDevice,
                                                uint32_t queueFamilyIndex,
@@ -678,7 +695,11 @@ wsi_GetPhysicalDeviceXcbPresentationSupportKHR(VkPhysicalDevice physicalDevice,
    if (!wsi_conn)
       return false;
 
-   if (!wsi_device->sw) {
+   bool host_presented = false;
+#ifdef XRGAME_X11_HOST
+   host_presented = x11_host_display() != NULL;
+#endif
+   if (!wsi_device->sw && !host_presented) {
       if (!wsi_x11_check_for_dri3(wsi_conn))
          return false;
    }
@@ -753,7 +774,11 @@ x11_surface_get_support(VkIcdSurfaceBase *icd_surface,
    if (!wsi_conn)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
 
-   if (!wsi_device->sw) {
+   bool host_presented = false;
+#ifdef XRGAME_X11_HOST
+   host_presented = x11_host_display() != NULL;
+#endif
+   if (!wsi_device->sw && !host_presented) {
       if (!wsi_x11_check_for_dri3(wsi_conn)) {
          *pSupported = false;
          return VK_SUCCESS;
@@ -1263,6 +1288,8 @@ struct x11_image {
    struct wsi_image                          base;
 #ifdef __ANDROID__
    struct AHardwareBuffer *ahb;
+#else
+   int                                       host_fd; /* dma-buf until imported */
 #endif
    xcb_pixmap_t                              pixmap;
    xcb_xfixes_region_t                       update_region; /* long lived XID */
@@ -1299,6 +1326,16 @@ struct x11_present_timing_entry {
    uint64_t ust;
 };
 #define X11_SWAPCHAIN_REFRESH_RATE_WINDOW_SIZE 16
+
+#ifdef XRGAME_X11_HOST
+/* Sibling indices from the surface server's root down to a surface window. */
+#define XRGAME_STACK_DEPTH 8
+struct x11_host_geometry {
+   int16_t x, y;
+   uint16_t width, height;
+   bool viewable;
+};
+#endif
 
 struct x11_swapchain {
    struct wsi_swapchain                        base;
@@ -1370,10 +1407,27 @@ struct x11_swapchain {
    bool                                         has_reliable_msc;
    bool                                         last_complete_is_flip;
 
+#ifdef XRGAME_X11_HOST
+   /* XRGAME_X11_HOST_DISPLAY: conn/window are the host's; the surface's own
+    * server supplies geometry and visibility. */
+   xcb_connection_t *                           surface_conn;
+   xcb_connection_t *                           track_conn;
+   xcb_window_t                                 surface_window;
+   struct x11_host_geometry                     host_geometry;
+   bool                                         host_mapped;
+   uint32_t                                     host_key[XRGAME_STACK_DEPTH];
+   uint32_t                                     host_key_len;
+   uint32_t                                     host_presents;
+#endif
+
    struct x11_image                             images[0];
 };
 VK_DEFINE_NONDISP_HANDLE_CASTS(x11_swapchain, base.base, VkSwapchainKHR,
                                VK_OBJECT_TYPE_SWAPCHAIN_KHR)
+
+#ifdef XRGAME_X11_HOST
+#include "wsi_common_x11_host.inc"
+#endif
 
 static bool x11_refresh_rate_estimate_is_stable(struct x11_swapchain *swapchain, uint64_t base_rate)
 {
@@ -1809,7 +1863,7 @@ x11_handle_dri3_present_event(struct x11_swapchain *chain,
 
    return VK_SUCCESS;
 }
-#if defined(HAVE_X11_DRM) || defined(__ANDROID__)
+#if defined(HAVE_X11_DRM) || defined(__ANDROID__) || defined(XRGAME_X11_HOST)
 /**
  * Send image to X server via Present extension.
  */
@@ -2045,17 +2099,18 @@ static VkResult x11_swapchain_read_status_atomic(struct x11_swapchain *chain)
    return chain->status;
 }
 
-/* SteamPSP: Wine presents through Android hardware buffers, which carry no fence to the
- * X server. The image has to be finished before it is handed over in every present mode,
- * so the swapchain behaves like MAILBOX on Xorg.
+/* SteamPSP: Wine, and the Steam client through the host display, present Android hardware
+ * buffers, which carry no fence to the X server. The image has to be finished before it is
+ * handed over in every present mode, so the swapchain behaves like MAILBOX on Xorg.
  */
 static bool
-x11_android_ahb_present(void)
+x11_ahb_present(void)
 {
 #ifdef __ANDROID__
    return getenv("XRGAME_X11_AHB") != NULL;
 #else
-   return false;
+   /* Host-allocated images carry no implicit fence either. */
+   return x11_host_display() != NULL;
 #endif
 }
 
@@ -2094,7 +2149,7 @@ x11_present_to_x11(struct x11_swapchain *chain, uint32_t image_index,
    if (chain->base.wsi->sw && !chain->has_mit_shm)
       result = x11_present_to_x11_sw(chain, image_index);
    else
-#if defined(HAVE_X11_DRM) || defined(__ANDROID__)
+#if defined(HAVE_X11_DRM) || defined(__ANDROID__) || defined(XRGAME_X11_HOST)
       result = x11_present_to_x11_dri3(chain, image_index, target_msc, present_mode);
 #else
       UNREACHABLE("X11 missing DRI3 support!");
@@ -2547,7 +2602,7 @@ x11_manage_present_queue(void *state)
       bool need_fence_wait = !chain->base.image_info.explicit_sync &&
                              ((!wsi_conn->is_xwayland &&
                                present_mode == VK_PRESENT_MODE_MAILBOX_KHR) ||
-                              x11_android_ahb_present());
+                              x11_ahb_present());
 
       bool need_timing_fence_wait = x11_swapchain_present_timing_is_out_of_order_completion(
             chain, wsi_conn, &chain->images[image_index].timing_request);
@@ -2563,7 +2618,18 @@ x11_manage_present_queue(void *state)
          }
       }
 
+      bool host_resized = false;
+#ifdef XRGAME_X11_HOST
+      if (chain->surface_conn)
+         x11_host_track(chain, &host_resized);
+#endif
+
       mtx_lock(&chain->thread_state_lock);
+
+      /* The surface server sends no Present ConfigureNotify; report the
+       * resize it reported to us instead. */
+      if (host_resized)
+         x11_swapchain_result(chain, VK_SUBOPTIMAL_KHR);
 
       /* In IMMEDIATE and MAILBOX modes, there is a risk that we have exhausted the presentation queue,
        * since IDLE could return multiple times before observing a COMPLETE. */
@@ -2648,6 +2714,11 @@ x11_image_init(VkDevice device_h, struct x11_swapchain *chain,
                struct x11_image *image)
 {
    VkResult result;
+
+#ifdef XRGAME_X11_HOST
+   if (chain->base.image_info.image_type == WSI_IMAGE_TYPE_XRGAME_HOST)
+      return x11_host_image_init(chain, image);
+#endif
 
    result = wsi_create_image(&chain->base, &chain->base.image_info,
                              &image->base);
@@ -2819,6 +2890,15 @@ x11_image_finish(struct x11_swapchain *chain,
                  struct x11_image *image)
 {
    xcb_void_cookie_t cookie;
+#ifdef XRGAME_X11_HOST
+   /* The host has neither the SYNC fence nor the XFIXES region; only the pixmap. */
+   if (chain->base.image_info.image_type == WSI_IMAGE_TYPE_XRGAME_HOST) {
+      cookie = xcb_free_pixmap(chain->conn, image->pixmap);
+      xcb_discard_reply(chain->conn, cookie.sequence);
+      wsi_destroy_image(&chain->base, &image->base);
+      return;
+   }
+#endif
    if (!chain->base.wsi->sw || chain->has_mit_shm) {
 #ifdef HAVE_X11_DRM
       cookie = xcb_sync_destroy_fence(chain->conn, image->sync_fence);
@@ -3171,7 +3251,7 @@ x11_swapchain_destroy(struct wsi_swapchain *wsi_chain,
 
    for (uint32_t i = 0; i < chain->base.image_count; i++)
       x11_image_finish(chain, pAllocator, &chain->images[i]);
-#if defined(HAVE_X11_DRM) || defined(__ANDROID__)
+#if defined(HAVE_X11_DRM) || defined(__ANDROID__) || defined(XRGAME_X11_HOST)
    xcb_void_cookie_t cookie;
    xcb_unregister_for_special_event(chain->event_conn, chain->special_event);
    cookie = xcb_present_select_input_checked(chain->event_conn, chain->event_id,
@@ -3179,7 +3259,12 @@ x11_swapchain_destroy(struct wsi_swapchain *wsi_chain,
                                              XCB_PRESENT_EVENT_MASK_NO_EVENT);
    xcb_discard_reply(chain->event_conn, cookie.sequence);
 #endif
-
+#ifdef XRGAME_X11_HOST
+   if (chain->surface_conn) {
+      xcb_destroy_window(chain->conn, chain->window);
+      xcb_flush(chain->conn);
+   }
+#endif
    mtx_destroy(&chain->present_progress_mutex);
    u_cnd_monotonic_destroy(&chain->present_progress_cond);
    mtx_destroy(&chain->thread_state_lock);
@@ -3263,7 +3348,7 @@ x11_get_min_image_count_for_present_mode(struct wsi_device *wsi_device,
                                          VkPresentModeKHR present_mode)
 {
    uint32_t min_image_count = x11_get_min_image_count(wsi_device, wsi_conn->is_xwayland);
-   if (present_mode == VK_PRESENT_MODE_MAILBOX_KHR || x11_android_ahb_present())
+   if (present_mode == VK_PRESENT_MODE_MAILBOX_KHR || x11_ahb_present())
       return MAX2(min_image_count, X11_SWAPCHAIN_MAILBOX_IMAGES);
    else
       return min_image_count;
@@ -3313,7 +3398,7 @@ x11_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
    unsigned num_images = pCreateInfo->minImageCount;
    if (!wsi_device->x11.strict_imageCount) {
       if (present_mode == VK_PRESENT_MODE_MAILBOX_KHR ||
-          x11_android_ahb_present() ||
+          x11_ahb_present() ||
           wsi_device->x11.ensure_minImageCount) {
          unsigned present_mode_images = x11_get_min_image_count_for_present_mode(
                wsi_device, wsi_conn, present_mode);
@@ -3373,15 +3458,48 @@ x11_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
       return VK_ERROR_OUT_OF_HOST_MEMORY;
    }
 
+#ifdef XRGAME_X11_HOST
+   xcb_connection_t *host_conn = NULL;
+   xcb_window_t host_window = XCB_NONE;
+   uint32_t host_depth = 0;
+   struct x11_host_geometry host_geometry = {0};
+   if (x11_host_display()) {
+      result = x11_host_window_create(conn, window, &host_conn, &host_window,
+                                      &host_depth, &host_geometry);
+      /* The present thread looks the host connection up; create it here. */
+      if (result == VK_SUCCESS && !wsi_x11_get_connection(wsi_device, host_conn))
+         result = VK_ERROR_OUT_OF_HOST_MEMORY;
+      if (result != VK_SUCCESS) {
+         if (host_window) {
+            xcb_destroy_window(host_conn, host_window);
+            xcb_flush(host_conn);
+         }
+         mtx_destroy(&chain->present_progress_mutex);
+         mtx_destroy(&chain->thread_state_lock);
+         u_cnd_monotonic_destroy(&chain->thread_state_cond);
+         u_cnd_monotonic_destroy(&chain->present_progress_cond);
+         vk_free(pAllocator, chain);
+         return result;
+      }
+   }
+#endif
+
    uint32_t present_caps = 0;
 #ifdef HAVE_X11_DRM
-   xcb_present_query_capabilities_cookie_t present_query_cookie;
-   xcb_present_query_capabilities_reply_t *present_query_reply;
-   present_query_cookie = xcb_present_query_capabilities(conn, window);
-   present_query_reply = xcb_present_query_capabilities_reply(conn, present_query_cookie, NULL);
-   if (present_query_reply) {
-      present_caps = present_query_reply->capabilities;
-      free(present_query_reply);
+   /* A surface server without Present would close the connection. */
+   bool query_present = true;
+#ifdef XRGAME_X11_HOST
+   query_present = host_conn == NULL;
+#endif
+   if (query_present) {
+      xcb_present_query_capabilities_cookie_t present_query_cookie;
+      xcb_present_query_capabilities_reply_t *present_query_reply;
+      present_query_cookie = xcb_present_query_capabilities(conn, window);
+      present_query_reply = xcb_present_query_capabilities_reply(conn, present_query_cookie, NULL);
+      if (present_query_reply) {
+         present_caps = present_query_reply->capabilities;
+         free(present_query_reply);
+      }
    }
 #endif
 
@@ -3393,6 +3511,8 @@ x11_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
    struct wsi_cpu_image_params cpu_image_params;
 #ifdef __ANDROID__
    struct wsi_base_image_params android_image_params = { WSI_IMAGE_TYPE_ANDROID };
+#else
+   struct wsi_base_image_params host_image_params = { WSI_IMAGE_TYPE_XRGAME_HOST };
 #endif
    uint64_t *modifiers[2] = {NULL, NULL};
    if (wsi_device->sw) {
@@ -3402,8 +3522,11 @@ x11_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
       };
       image_params = &cpu_image_params.base;
 #ifdef __ANDROID__
-   } else if (x11_android_ahb_present()) {
+   } else if (x11_ahb_present()) {
       image_params = &android_image_params;
+#else
+   } else if (host_conn) {
+      image_params = &host_image_params;
 #endif
    } else {
 #ifdef HAVE_X11_DRM
@@ -3467,6 +3590,22 @@ x11_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
                                          conn);
    chain->window = window;
    chain->depth = bit_depth;
+#ifdef XRGAME_X11_HOST
+   if (host_conn) {
+      chain->surface_conn = conn;
+      chain->surface_window = window;
+      chain->track_conn = x11_host_tracking_connection(window, &host_geometry);
+      chain->conn = host_conn;
+      /* The images are presented to the host window, so its events arrive on the host
+       * connection and not on the application's (or its dedicated event connection).
+       */
+      chain->event_conn = host_conn;
+      chain->window = host_window;
+      chain->depth = host_depth;
+      chain->host_geometry = host_geometry;
+      chain->host_mapped = host_geometry.viewable;
+   }
+#endif
    chain->extent = pCreateInfo->imageExtent;
    chain->send_sbc = 0;
    chain->sent_image_count = 0;
@@ -3504,7 +3643,7 @@ x11_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
     * 'PresentOptionSuboptimal' complete mode.
     */
    chain->copy_is_suboptimal = false;
-#if defined(HAVE_X11_DRM) || defined(__ANDROID__)
+#if defined(HAVE_X11_DRM) || defined(__ANDROID__) || defined(XRGAME_X11_HOST)
    /* For our swapchain we need to listen to following Present extension events:
     * - Configure: Window dimensions changed. Images in the swapchain might need
     *              to be reallocated.
@@ -3605,7 +3744,11 @@ x11_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
       goto fail_init_event_queue;
    }
 
-   chain->screen_resources = wsi_x11_connection_find_screen_resources(wsi_device, conn, window);
+   /* Refresh estimates translate chain->window, which is on the host. */
+#ifdef XRGAME_X11_HOST
+   if (!host_conn)
+#endif
+      chain->screen_resources = wsi_x11_connection_find_screen_resources(wsi_device, conn, window);
 
    /* It is safe to set it here as only one swapchain can be associated with
     * the window, and swapchain creation does the association. At this point
@@ -3632,13 +3775,19 @@ fail_init_images:
       x11_image_finish(chain, pAllocator, &chain->images[j]);
 
 fail_register:
-#if defined(HAVE_X11_DRM) || defined(__ANDROID__)
+#if defined(HAVE_X11_DRM) || defined(__ANDROID__) || defined(XRGAME_X11_HOST)
    xcb_unregister_for_special_event(chain->event_conn, chain->special_event);
 fail_select_input:
 #endif
    wsi_swapchain_finish(&chain->base);
 
 fail_alloc:
+#ifdef XRGAME_X11_HOST
+   if (host_window) {
+      xcb_destroy_window(host_conn, host_window);
+      xcb_flush(host_conn);
+   }
+#endif
    vk_free(pAllocator, chain);
 
    assert(result != VK_SUCCESS);

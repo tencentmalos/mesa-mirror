@@ -414,6 +414,10 @@ get_blit_type(const struct wsi_device *wsi,
    case WSI_IMAGE_TYPE_ANDROID:
       return WSI_SWAPCHAIN_NO_BLIT;
 #endif
+#if !defined(__ANDROID__) && defined(VK_USE_PLATFORM_XCB_KHR)
+   case WSI_IMAGE_TYPE_XRGAME_HOST:
+      return WSI_SWAPCHAIN_BUFFER_BLIT;
+#endif
    case WSI_IMAGE_TYPE_CPU: {
       const struct wsi_cpu_image_params *cpu_params =
          container_of(params, const struct wsi_cpu_image_params, base);
@@ -468,6 +472,10 @@ configure_image(const struct wsi_swapchain *chain,
 #if defined(__ANDROID__) && defined(VK_USE_PLATFORM_XCB_KHR)
    case WSI_IMAGE_TYPE_ANDROID:
       return wsi_x11_configure_android_image(chain, pCreateInfo, info);
+#endif
+#if !defined(__ANDROID__) && defined(VK_USE_PLATFORM_XCB_KHR)
+   case WSI_IMAGE_TYPE_XRGAME_HOST:
+      return wsi_x11_configure_host_image(chain, pCreateInfo, info);
 #endif
    case WSI_IMAGE_TYPE_CPU: {
       const struct wsi_cpu_image_params *cpu_params =
@@ -3263,7 +3271,8 @@ wsi_cmd_blit_image_to_buffer(VkCommandBuffer cmd_buffer,
                              uint32_t qfi)
 {
    assert(info->image_type == WSI_IMAGE_TYPE_CPU ||
-          info->image_type == WSI_IMAGE_TYPE_DRM);
+          info->image_type == WSI_IMAGE_TYPE_DRM ||
+          info->image_type == WSI_IMAGE_TYPE_XRGAME_HOST);
 
    VkImageMemoryBarrier img_mem_barrier = {
       .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
