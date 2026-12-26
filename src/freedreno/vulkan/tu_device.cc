@@ -3581,13 +3581,11 @@ tu_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
  * render straight into AHardwareBuffers.  TU_EXPOSE_AHB_ENTRYPOINTS=1 returns
  * those two commands whenever the physical device supports the extension.
  */
-VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
-tu_GetDeviceProcAddr(VkDevice _device, const char *pName)
+static PFN_vkVoidFunction
+tu_hidden_ahb_entrypoint(struct tu_device *device, const char *pName)
 {
-   VK_FROM_HANDLE(tu_device, device, _device);
-   PFN_vkVoidFunction func = vk_device_get_proc_addr(&device->vk, pName);
 #if DETECT_OS_ANDROID
-   if (!func && pName &&
+   if (pName &&
        device->vk.physical->supported_extensions.ANDROID_external_memory_android_hardware_buffer &&
        (strcmp(pName, "vkGetAndroidHardwareBufferPropertiesANDROID") == 0 ||
         strcmp(pName, "vkGetMemoryAndroidHardwareBufferANDROID") == 0)) {
@@ -3595,10 +3593,10 @@ tu_GetDeviceProcAddr(VkDevice _device, const char *pName)
       if (expose < 0)
          expose = debug_get_bool_option("TU_EXPOSE_AHB_ENTRYPOINTS", false);
       if (expose)
-         func = vk_device_dispatch_table_get(&device->vk.dispatch_table, pName);
+         return vk_device_dispatch_table_get(&device->vk.dispatch_table, pName);
    }
 #endif
-   return func;
+   return NULL;
 }
 
 VkResult
@@ -3781,7 +3779,10 @@ tu_GetDeviceProcAddr(VkDevice handle, const char *pName)
          return (PFN_vkVoidFunction)tu_get_pil_scope_readback;
       }
    }
-   return dev ? vk_device_get_proc_addr(&dev->vk, pName) : NULL;
+   if (!dev)
+      return NULL;
+   PFN_vkVoidFunction func = vk_device_get_proc_addr(&dev->vk, pName);
+   return func ? func : tu_hidden_ahb_entrypoint(dev, pName);
 }
 
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
