@@ -1847,6 +1847,117 @@ tu_nir_lower_fdm(nir_shader *shader, const struct lower_fdm_options *options)
 }
 
 static bool
+tu_nir_visualize_fdm_instr(nir_builder *b, nir_intrinsic_instr *intrin,
+                           void *data)
+{
+   if (intrin->intrinsic != nir_intrinsic_store_deref)
+      return false;
+
+   nir_deref_instr *deref = nir_src_as_deref(intrin->src[0]);
+   if (deref->deref_type != nir_deref_type_var ||
+       !nir_deref_mode_is(deref, nir_var_shader_out))
+      return false;
+
+   nir_variable *var = deref->var;
+   if ((var->data.location != FRAG_RESULT_DATA0 &&
+        var->data.location != FRAG_RESULT_COLOR) ||
+       var->data.index != 0)
+      return false;
+
+   enum glsl_base_type base = glsl_get_base_type(var->type);
+   if (base != GLSL_TYPE_FLOAT && base != GLSL_TYPE_FLOAT16)
+      return false;
+
+   nir_def *value = intrin->src[1].ssa;
+   if (value->num_components < 3)
+      return false;
+
+   b->cursor = nir_before_instr(&intrin->instr);
+   nir_def *size = nir_load_frag_size(b);
+   nir_def *area = nir_imul(b, nir_channel(b, size, 0), nir_channel(b, size, 1));
+   nir_def *tint =
+      nir_bcsel(b, nir_ige_imm(b, area, 16), nir_imm_vec3(b, 1.0, 0.0, 0.0),
+      nir_bcsel(b, nir_ige_imm(b, area, 8), nir_imm_vec3(b, 1.0, 0.5, 0.0),
+      nir_bcsel(b, nir_ige_imm(b, area, 4), nir_imm_vec3(b, 1.0, 1.0, 0.0),
+                nir_imm_vec3(b, 0.0, 1.0, 0.0))));
+   nir_def *amount = nir_bcsel(b, nir_ige_imm(b, area, 2),
+                               nir_imm_float(b, 0.5), nir_imm_float(b, 0.0));
+   tint = nir_f2fN(b, tint, value->bit_size);
+   amount = nir_replicate(b, nir_f2fN(b, amount, value->bit_size), 3);
+   nir_def *color = nir_trim_vector(b, value, 3);
+   nir_def *rgb = nir_fadd(b, color, nir_fmul(b, nir_fsub(b, tint, color), amount));
+
+   nir_def *channels[NIR_MAX_VEC_COMPONENTS];
+   for (unsigned i = 0; i < value->num_components; i++)
+      channels[i] = i < 3 ? nir_channel(b, rgb, i) : nir_channel(b, value, i);
+   nir_src_rewrite(&intrin->src[1], nir_vec(b, channels, value->num_components));
+   return true;
+}
+
+static bool
+tu_nir_clamp_sample_index_instr(nir_builder *b, nir_instr *instr, void *data)
+{
+   const uint32_t max_samples = *(const uint32_t *) data;
+
+   if (instr->type == nir_instr_type_tex) {
+      nir_tex_instr *tex = nir_instr_as_tex(instr);
+      if (tex->op != nir_texop_txf_ms)
+         return false;
+      int index = nir_tex_instr_src_index(tex, nir_tex_src_ms_index);
+      if (index < 0)
+         return false;
+      nir_def *sample = tex->src[index].src.ssa;
+      b->cursor = nir_before_instr(instr);
+      nir_src_rewrite(&tex->src[index].src,
+                      nir_umin(b, sample, nir_imm_intN_t(b, max_samples - 1,
+                                                         sample->bit_size)));
+      return true;
+   }
+
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+
+   nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
+   switch (intrin->intrinsic) {
+   case nir_intrinsic_image_deref_load:
+   case nir_intrinsic_image_deref_sparse_load:
+   case nir_intrinsic_image_deref_store:
+   case nir_intrinsic_image_deref_atomic:
+   case nir_intrinsic_image_deref_atomic_swap:
+      break;
+   default:
+      return false;
+   }
+
+   nir_deref_instr *deref = nir_src_as_deref(intrin->src[0]);
+   if (glsl_get_sampler_dim(glsl_without_array(deref->type)) !=
+       GLSL_SAMPLER_DIM_MS)
+      return false;
+
+   nir_def *sample = intrin->src[2].ssa;
+   b->cursor = nir_before_instr(instr);
+   nir_src_rewrite(&intrin->src[2],
+                   nir_umin(b, sample, nir_imm_intN_t(b, max_samples - 1,
+                                                      sample->bit_size)));
+   return true;
+}
+
+static bool
+tu_nir_clamp_sample_index(nir_shader *shader, uint32_t max_samples)
+{
+   return nir_shader_instructions_pass(shader, tu_nir_clamp_sample_index_instr,
+                                       nir_metadata_control_flow,
+                                       &max_samples);
+}
+
+static bool
+tu_nir_visualize_fdm(nir_shader *shader)
+{
+   return nir_shader_intrinsics_pass(shader, tu_nir_visualize_fdm_instr,
+                                     nir_metadata_control_flow, NULL);
+}
+
+static bool
 lower_ssbo_descriptor_instr(nir_builder *b, nir_intrinsic_instr *intrin,
                             void *cb_data)
 {
@@ -3557,6 +3668,9 @@ tu_lower_nir(struct tu_device *dev,
    };
    NIR_PASS(_, nir, nir_opt_access, &access_options);
 
+   if (tu_env.max_samples)
+      NIR_PASS(_, nir, tu_nir_clamp_sample_index, tu_env.max_samples);
+
    bool has_hw_multiview =
       dev->physical_device->info->props.has_hw_multiview;
 
@@ -3600,6 +3714,8 @@ tu_lower_nir(struct tu_device *dev,
          ~(key->read_only_input_attachments >> 1) :
          key->unscaled_input_fragcoord,
    };
+   if (key->fdm_visualize && nir->info.stage == MESA_SHADER_FRAGMENT)
+      NIR_PASS(_, nir, tu_nir_visualize_fdm);
    NIR_PASS(_, nir, tu_nir_lower_fdm, &fdm_options);
 
    if (nir->info.stage != MESA_SHADER_FRAGMENT &&

@@ -46,6 +46,10 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#ifdef __ANDROID__
+#include <android/hardware_buffer.h>
+#include <poll.h>
+#endif
 #include "drm-uapi/drm_fourcc.h"
 #include "util/libdrm.h"
 #include "util/cnd_monotonic.h"
@@ -1257,6 +1261,9 @@ struct x11_image_pending_completion {
 
 struct x11_image {
    struct wsi_image                          base;
+#ifdef __ANDROID__
+   struct AHardwareBuffer *ahb;
+#endif
    xcb_pixmap_t                              pixmap;
    xcb_xfixes_region_t                       update_region; /* long lived XID */
    xcb_xfixes_region_t                       update_area;   /* the above or None */
@@ -1802,7 +1809,7 @@ x11_handle_dri3_present_event(struct x11_swapchain *chain,
 
    return VK_SUCCESS;
 }
-#ifdef HAVE_X11_DRM
+#if defined(HAVE_X11_DRM) || defined(__ANDROID__)
 /**
  * Send image to X server via Present extension.
  */
@@ -1838,7 +1845,10 @@ x11_present_to_x11_dri3(struct x11_swapchain *chain, uint32_t image_index,
        !wsi_device->x11.ignore_suboptimal)
       options |= XCB_PRESENT_OPTION_SUBOPTIMAL;
 
-   xshmfence_reset(image->shm_fence);
+#ifdef HAVE_X11_DRM
+   if (image->shm_fence)
+      xshmfence_reset(image->shm_fence);
+#endif
 
    if (!chain->base.image_info.explicit_sync) {
       ++chain->sent_image_count;
@@ -2035,6 +2045,20 @@ static VkResult x11_swapchain_read_status_atomic(struct x11_swapchain *chain)
    return chain->status;
 }
 
+/* SteamPSP: Wine presents through Android hardware buffers, which carry no fence to the
+ * X server. The image has to be finished before it is handed over in every present mode,
+ * so the swapchain behaves like MAILBOX on Xorg.
+ */
+static bool
+x11_android_ahb_present(void)
+{
+#ifdef __ANDROID__
+   return getenv("XRGAME_X11_AHB") != NULL;
+#else
+   return false;
+#endif
+}
+
 static bool
 x11_swapchain_present_timing_is_out_of_order_completion(
       const struct x11_swapchain *chain,
@@ -2070,7 +2094,7 @@ x11_present_to_x11(struct x11_swapchain *chain, uint32_t image_index,
    if (chain->base.wsi->sw && !chain->has_mit_shm)
       result = x11_present_to_x11_sw(chain, image_index);
    else
-#ifdef HAVE_X11_DRM
+#if defined(HAVE_X11_DRM) || defined(__ANDROID__)
       result = x11_present_to_x11_dri3(chain, image_index, target_msc, present_mode);
 #else
       UNREACHABLE("X11 missing DRI3 support!");
@@ -2521,8 +2545,9 @@ x11_manage_present_queue(void *state)
        * not be fully rendered at present time).
        */
       bool need_fence_wait = !chain->base.image_info.explicit_sync &&
-                             !wsi_conn->is_xwayland &&
-                             present_mode == VK_PRESENT_MODE_MAILBOX_KHR;
+                             ((!wsi_conn->is_xwayland &&
+                               present_mode == VK_PRESENT_MODE_MAILBOX_KHR) ||
+                              x11_android_ahb_present());
 
       bool need_timing_fence_wait = x11_swapchain_present_timing_is_out_of_order_completion(
             chain, wsi_conn, &chain->images[image_index].timing_request);
@@ -2589,6 +2614,10 @@ x11_manage_present_queue(void *state)
    return 0;
 }
 
+#ifdef __ANDROID__
+#include "wsi_common_x11_android.inc"
+#endif
+
 static uint8_t *
 alloc_shm(struct wsi_image *imagew, unsigned size)
 {
@@ -2622,9 +2651,20 @@ x11_image_init(VkDevice device_h, struct x11_swapchain *chain,
 
    result = wsi_create_image(&chain->base, &chain->base.image_info,
                              &image->base);
-   if (result != VK_SUCCESS)
+   if (result != VK_SUCCESS) {
+#ifdef __ANDROID__
+      if (image->ahb) {
+         AHardwareBuffer_release(image->ahb);
+         image->ahb = NULL;
+      }
+#endif
       return result;
+   }
 
+#ifdef __ANDROID__
+   if (chain->base.image_info.image_type == WSI_IMAGE_TYPE_ANDROID)
+      return x11_android_image_attach(chain, image);
+#endif
    image->update_region = None;
    if (chain->base.wsi->sw && !chain->has_mit_shm)
       return VK_SUCCESS;
@@ -2803,6 +2843,12 @@ x11_image_finish(struct x11_swapchain *chain,
    }
 
    wsi_destroy_image(&chain->base, &image->base);
+#ifdef __ANDROID__
+   if (image->ahb) {
+      AHardwareBuffer_release(image->ahb);
+      image->ahb = NULL;
+   }
+#endif
 #ifdef HAVE_SYS_SHM_H
    if (image->shmaddr)
       shmdt(image->shmaddr);
@@ -3125,7 +3171,7 @@ x11_swapchain_destroy(struct wsi_swapchain *wsi_chain,
 
    for (uint32_t i = 0; i < chain->base.image_count; i++)
       x11_image_finish(chain, pAllocator, &chain->images[i]);
-#ifdef HAVE_X11_DRM
+#if defined(HAVE_X11_DRM) || defined(__ANDROID__)
    xcb_void_cookie_t cookie;
    xcb_unregister_for_special_event(chain->event_conn, chain->special_event);
    cookie = xcb_present_select_input_checked(chain->event_conn, chain->event_id,
@@ -3217,7 +3263,7 @@ x11_get_min_image_count_for_present_mode(struct wsi_device *wsi_device,
                                          VkPresentModeKHR present_mode)
 {
    uint32_t min_image_count = x11_get_min_image_count(wsi_device, wsi_conn->is_xwayland);
-   if (present_mode == VK_PRESENT_MODE_MAILBOX_KHR)
+   if (present_mode == VK_PRESENT_MODE_MAILBOX_KHR || x11_android_ahb_present())
       return MAX2(min_image_count, X11_SWAPCHAIN_MAILBOX_IMAGES);
    else
       return min_image_count;
@@ -3267,6 +3313,7 @@ x11_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
    unsigned num_images = pCreateInfo->minImageCount;
    if (!wsi_device->x11.strict_imageCount) {
       if (present_mode == VK_PRESENT_MODE_MAILBOX_KHR ||
+          x11_android_ahb_present() ||
           wsi_device->x11.ensure_minImageCount) {
          unsigned present_mode_images = x11_get_min_image_count_for_present_mode(
                wsi_device, wsi_conn, present_mode);
@@ -3344,6 +3391,9 @@ x11_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
 #endif
    struct wsi_base_image_params *image_params = NULL;
    struct wsi_cpu_image_params cpu_image_params;
+#ifdef __ANDROID__
+   struct wsi_base_image_params android_image_params = { WSI_IMAGE_TYPE_ANDROID };
+#endif
    uint64_t *modifiers[2] = {NULL, NULL};
    if (wsi_device->sw) {
       cpu_image_params = (struct wsi_cpu_image_params) {
@@ -3351,6 +3401,10 @@ x11_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
          .alloc_shm = wsi_conn->has_mit_shm ? &alloc_shm : NULL,
       };
       image_params = &cpu_image_params.base;
+#ifdef __ANDROID__
+   } else if (x11_android_ahb_present()) {
+      image_params = &android_image_params;
+#endif
    } else {
 #ifdef HAVE_X11_DRM
       drm_image_params = (struct wsi_drm_image_params) {
@@ -3450,7 +3504,7 @@ x11_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
     * 'PresentOptionSuboptimal' complete mode.
     */
    chain->copy_is_suboptimal = false;
-#ifdef HAVE_X11_DRM
+#if defined(HAVE_X11_DRM) || defined(__ANDROID__)
    /* For our swapchain we need to listen to following Present extension events:
     * - Configure: Window dimensions changed. Images in the swapchain might need
     *              to be reallocated.
@@ -3578,7 +3632,7 @@ fail_init_images:
       x11_image_finish(chain, pAllocator, &chain->images[j]);
 
 fail_register:
-#ifdef HAVE_X11_DRM
+#if defined(HAVE_X11_DRM) || defined(__ANDROID__)
    xcb_unregister_for_special_event(chain->event_conn, chain->special_event);
 fail_select_input:
 #endif
