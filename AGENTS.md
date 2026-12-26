@@ -27,8 +27,8 @@ code, comments and commit messages.
 | SteamPSP Steam client | aarch64 glibc, X11, Zink | `XRGAME_X11_HOST_DISPLAY`, kopper pixmap readback |
 | Azahar, Swan XR | Android, NDK r29 | Fragment density map 2, encoder layouts, foveated rendering |
 
-`tu_debug_flags` has 64 bits. Bit 61 is reserved for PIL work, 62 is `fdmviz`,
-63 is free. Retire finished diagnostics before adding more.
+`tu_debug_flags` has 64 bits. Bits 0 to 62 are taken (62 is `fdmviz`),
+only 63 is free. Retire finished diagnostics before adding more.
 
 ## Rules for changes
 
