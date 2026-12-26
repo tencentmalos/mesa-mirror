@@ -1846,6 +1846,18 @@ tu_nir_lower_fdm(nir_shader *shader, const struct lower_fdm_options *options)
                                         const_cast<struct lower_fdm_options *>(options));
 }
 
+/* Tints of luminance 1, so the visualization keeps the colour's own luminance. Passes that read
+ * an already tinted target, and exposure applied after HDR passes, do not compound it.
+ */
+static nir_def *
+tu_fdm_visualize_tint(nir_builder *b, float r, float g, float bl)
+{
+   float luma = 0.2126f * r + 0.7152f * g + 0.0722f * bl;
+   return nir_imm_vec3(b, 0.25f + 0.75f * r / luma,
+                       0.25f + 0.75f * g / luma,
+                       0.25f + 0.75f * bl / luma);
+}
+
 static bool
 tu_nir_visualize_fdm_instr(nir_builder *b, nir_intrinsic_instr *intrin,
                            void *data)
@@ -1876,16 +1888,17 @@ tu_nir_visualize_fdm_instr(nir_builder *b, nir_intrinsic_instr *intrin,
    nir_def *size = nir_load_frag_size(b);
    nir_def *area = nir_imul(b, nir_channel(b, size, 0), nir_channel(b, size, 1));
    nir_def *tint =
-      nir_bcsel(b, nir_ige_imm(b, area, 16), nir_imm_vec3(b, 1.0, 0.0, 0.0),
-      nir_bcsel(b, nir_ige_imm(b, area, 8), nir_imm_vec3(b, 1.0, 0.5, 0.0),
-      nir_bcsel(b, nir_ige_imm(b, area, 4), nir_imm_vec3(b, 1.0, 1.0, 0.0),
-                nir_imm_vec3(b, 0.0, 1.0, 0.0))));
-   nir_def *amount = nir_bcsel(b, nir_ige_imm(b, area, 2),
-                               nir_imm_float(b, 0.5), nir_imm_float(b, 0.0));
+      nir_bcsel(b, nir_ige_imm(b, area, 16), tu_fdm_visualize_tint(b, 1.0f, 0.0f, 0.0f),
+      nir_bcsel(b, nir_ige_imm(b, area, 8), tu_fdm_visualize_tint(b, 1.0f, 0.5f, 0.0f),
+      nir_bcsel(b, nir_ige_imm(b, area, 4), tu_fdm_visualize_tint(b, 1.0f, 1.0f, 0.0f),
+                tu_fdm_visualize_tint(b, 0.0f, 1.0f, 0.0f))));
    tint = nir_f2fN(b, tint, value->bit_size);
-   amount = nir_replicate(b, nir_f2fN(b, amount, value->bit_size), 3);
    nir_def *color = nir_trim_vector(b, value, 3);
-   nir_def *rgb = nir_fadd(b, color, nir_fmul(b, nir_fsub(b, tint, color), amount));
+   nir_def *weights =
+      nir_f2fN(b, nir_imm_vec3(b, 0.2126f, 0.7152f, 0.0722f), value->bit_size);
+   nir_def *luma = nir_replicate(b, nir_fdot(b, color, weights), 3);
+   nir_def *rgb = nir_bcsel(b, nir_ige_imm(b, area, 2),
+                            nir_fmul(b, tint, luma), color);
 
    nir_def *channels[NIR_MAX_VEC_COMPONENTS];
    for (unsigned i = 0; i < value->num_components; i++)
