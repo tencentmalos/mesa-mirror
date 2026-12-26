@@ -3975,7 +3975,9 @@ tu6_render_tile(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
    if (!cmd->state.rp.pil_render_in_draw_cs)
       tu_pil_stage_boundary(cmd, cs, 3, false);
    tu_pil_bin_timestamps_begin<CHIP>(cmd, cs);
+   tu_pil_raw_tile(cmd, cs, false);
    tu_cs_emit_call(cs, &cmd->draw_cs);
+   tu_pil_raw_tile(cmd, cs, true);
    tu_pil_stage_boundary(cmd, cs, 3, true);
    tu_pil_bin_timestamps_end(cmd, cs);
 

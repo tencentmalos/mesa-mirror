@@ -80,6 +80,7 @@ static const struct debug_control tu_debug_options[] = {
    { "piltslastbin", TU_DEBUG_PIL_TS_LAST_BIN },
    { "pilnobvsurfaces", TU_DEBUG_PIL_NO_BV_SURFACES },
    { "pilcb", TU_DEBUG_PIL_CONCURRENT_BINNING },
+   { "pilnativecounters", TU_DEBUG_PIL_NATIVE_COUNTERS },
    { NULL, 0 }
 };
 

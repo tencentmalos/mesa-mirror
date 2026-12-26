@@ -364,6 +364,7 @@ struct tu_render_pass_state
     * after the attachment loads, see tu_pil_gmem_render_begin().
     */
    bool pil_render_in_draw_cs;
+   uint32_t pil_first_raw_draw;
 
    uint32_t drawcall_count;
 
@@ -749,6 +750,9 @@ struct tu_cmd_buffer
    bool pil_context_active;
    bool pil_sdk_draws;
    bool pil_stages;
+   bool pil_serialize_draws;
+   bool pil_isolated_dispatches;
+   struct tu_pil_raw_capture *pil_raw;
    bool pil_tile_store;
    uint64_t pil_dynamic_surface;
    bool pil_queue_marker;

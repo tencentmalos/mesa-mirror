@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT
- * RenderDoc PIL diagnostics on Odin3. Keep KGSL leases, command recordings
+ * RenderDoc PIL diagnostics on Adreno 830 and 840. Keep KGSL leases, command recordings
  * and queue executions device-local. Calibration markers carry no metric data.
  */
 #include "tu_pil_scope.h"
@@ -36,6 +36,28 @@ static constexpr unsigned max_counters = 256;
 static constexpr unsigned max_lanes = 1024;
 /* DBGC configuration registers 0x700..0x7df. */
 static constexpr unsigned config_regs = 0xe0;
+/* Some BR blocks have KGSL perf-RAM slots but no DBGC low-overhead route.
+ * Take the same 64-bit snapshots as Vulkan performance queries, at isolated
+ * draw boundaries. The SDK still evaluates each metric from its own lanes. */
+static constexpr unsigned max_raw_lanes = 8;
+/* BR has 14 CP, 4 TSE and 24 SP slots. The two SP trigger routes alias. */
+static constexpr unsigned max_dispatch_lanes = 14 + 4 + 24;
+static constexpr unsigned raw_ordinals = 4096;
+static constexpr unsigned raw_rows = 8 * raw_ordinals;
+static constexpr uint32_t raw_tile_token = 0x50494c54;
+struct tu_pil_raw_capture {
+   unsigned count;
+   uint16_t regs[max_raw_lanes];
+   uint8_t streams[max_raw_lanes];
+   unsigned dispatch_count;
+   uint16_t dispatch_regs[max_dispatch_lanes];
+   uint8_t dispatch_streams[max_dispatch_lanes];
+   unsigned offset;
+   unsigned next_tile_row;
+   bool overflow;
+   bool active() const { return count || dispatch_count; }
+   unsigned stride() const { return 8 * (count + dispatch_count + 1); }
+};
 struct tu_pil_draw_slots {
    VkBuffer buffer;
    VkDeviceSize offset;
@@ -46,6 +68,7 @@ struct tu_pil_draw_slots {
 };
 struct queue_capture;
 struct scope_binding {
+   tu_pil_raw_capture raw;
    queue_capture *queue_capture_state;
    scope_kind kind;
    const void *target;
@@ -79,6 +102,22 @@ struct scope_binding {
 
 enum : uint8_t { pipe_br = 0, pipe_bv = 1 };
 
+/* The scope writer programs the DBGC directly. Select only the chip IDs
+ * with the A830/A840 LOPC register and record layout. */
+static bool
+has_pil_scope_layout(const tu_device *dev)
+{
+   switch (dev->physical_device->dev_id.chip_id) {
+   case 0x44050000: /* A830 */
+   case 0x44050001: /* A830, revision 1 */
+   case 0x44050a31: /* A840, three slices */
+   case 0x44050a21: /* A840, two slices */
+      return true;
+   default:
+      return false;
+   }
+}
+
 /* How the A830 DBGC samples one KGSL counter block in low-overhead mode.
  * A counter register has a fixed LOPC stream id; on BR it is the index of
  * the 64-bit register in the RBBM_PERFCTR file, (offset - 0x1b0) / 2. The
@@ -86,7 +125,7 @@ enum : uint8_t { pipe_br = 0, pipe_bv = 1 };
  * that owns its select bit is set; a draw's value is the difference between
  * the samples around it, so the cluster decides which part of the draw the
  * counter covers. Only routes observed on Odin3 are listed; lanes in other
- * blocks are rejected.
+ * blocks can use register snapshots if their counter bank is known.
  *
  * The SP counters can be sampled in SP_VS or SP_PS. Vertex-stage countables
  * use SP_VS; everything else uses SP_PS, the last stage of a draw, so that
@@ -96,7 +135,7 @@ enum : uint8_t { pipe_br = 0, pipe_bv = 1 };
  * countables have advanced into the next draws by the time it fires (GoW4:
  * FE_INPUT_PRIM gives 160 and 0 for two consecutive 80-triangle draws, and
  * 17% of the frame's primitives move between draws from run to run while
- * BE_OUTPUT_VISIBLE_PRIM is stable), so they are refused. */
+ * BE_OUTPUT_VISIBLE_PRIM is stable). These countables require isolated draws. */
 enum a830_countables : uint8_t {
    countables_all,
    countables_vs,
@@ -163,6 +202,30 @@ static constexpr uint32_t unsampled_bv_stream = 200;
 /* Shared stream id of counters without a route. No record carries it. */
 static constexpr uint32_t unrouted_stream = 254;
 
+/* Validate the KGSL lease against the A8XX register banks (a6xx.xml).
+ * GBIF has its own register file; give its eight slots distinct IDs in
+ * the unused range between native BV_SP and the unsampled BV descriptors. */
+static int
+register_sample_stream(uint32_t group, uint32_t offset)
+{
+   static constexpr struct {
+      uint16_t group, first, slots, stream;
+   } banks[] = {
+      {1,  0x1cc,  4,  14}, /* RBBM */
+      {2,  0x1d4,  8,  18}, /* PC */
+      {8,  0x226, 24,  59}, /* UCHE */
+      {9,  0x256, 12,  83}, /* TP */
+      {26, 0x2ba,  4, 133}, /* CMP */
+      {13, 0x3cc6, 8, 192}, /* GBIF */
+   };
+   for (const auto &bank : banks) {
+      if (group == bank.group && offset >= bank.first && offset < bank.first + 2u * bank.slots &&
+          !(offset & 1))
+         return bank.stream + (offset - bank.first) / 2;
+   }
+   return -1;
+}
+
 struct pil_counter {
    uint32_t group, selector, stream;
    uint16_t trigger, select;
@@ -178,6 +241,8 @@ struct tu_pil_state {
    std::mutex lock;
    bool enabled = false;
    bool sdk = false;
+   uint32_t mode = 0;
+   bool dispatch_client = false;
    unsigned recordings = 0;
    /* Bumped when a new lane set replaces one that finished recordings still
     * reference. Those recordings then report nothing. */
@@ -192,6 +257,8 @@ struct tu_pil_state {
    uint32_t refusal = TU_PIL_LANES_ACCEPTED, refused_group = 0, refused_selector = 0;
    /* SP counters are sampled both in SP_VS and SP_PS: drop every execution. */
    bool mixed_sample_points = false;
+   bool serialize_draws = false;
+   tu_pil_raw_capture raw = {};
    /* Largest BR records per sample seen in a result of the current lane set. */
    std::atomic<uint32_t> measured_records_per_sample{0};
    scope_binding *bindings = nullptr;
@@ -250,7 +317,6 @@ route_counter(uint32_t group, uint32_t selector, uint32_t offset, pil_counter *c
       c->stream = offset == 974 ? 155u : 0u;
       return route_ok;
    }
-   bool late = false;
    for (const auto &r : a830_routes) {
       if (r.group != group || offset < r.first || offset >= r.first + 2u * r.slots ||
           ((offset - r.first) & 1))
@@ -258,19 +324,16 @@ route_counter(uint32_t group, uint32_t selector, uint32_t offset, pil_counter *c
       if ((r.countables == countables_vs && !sp_vertex_countable(selector)) ||
           (r.countables == countables_not_vs && sp_vertex_countable(selector)))
          continue;
-      if (r.countables == countables_tse_be && !tse_back_end_countable(selector)) {
-         late = true;
-         continue;
-      }
       const unsigned slot = (offset - r.first) / 2;
       c->stream = r.stream + slot;
       c->pipe = r.pipe;
       c->trigger = r.trigger;
       c->select = r.select + (r.bit + slot) / 32;
       c->bit = (r.bit + slot) % 32;
-      return route_ok;
+      return r.countables == countables_tse_be && !tse_back_end_countable(selector)
+                ? route_late : route_ok;
    }
-   return late ? route_late : route_none;
+   return route_none;
 }
 
 /* The BV pipe runs only the binning pass of concurrent binning. A BV counter
@@ -294,16 +357,22 @@ unsampled_bv_counter(const tu_pil_state *state, pil_counter *c)
 }
 
 static bool
-same_request(const tu_pil_state *state, bool sdk, uint32_t count, const uint32_t *groups,
+same_request(const tu_pil_state *state, bool sdk, uint32_t mode, uint32_t count, const uint32_t *groups,
              const uint32_t *ids)
 {
-   return state->sdk == sdk && state->count == count &&
+   return state->sdk == sdk && state->mode == mode && state->count == count &&
           !memcmp(state->groups, groups, count * sizeof(groups[0])) &&
           !memcmp(state->selectors, ids, count * sizeof(ids[0]));
 }
 
 static uint32_t enable_lanes_locked(tu_device *dev, uint32_t mode, uint32_t count,
                                     const uint32_t *groups, const uint32_t *ids, bool sdk);
+
+static bool
+serial_pil_counters(const tu_device *dev)
+{
+   return !dev->instance->drirc.perf.allow_concurrent_binning && !TU_DEBUG(PIL_NATIVE_COUNTERS);
+}
 
 static uint32_t VKAPI_CALL
 enable_lanes(VkDevice device, uint32_t mode, uint32_t count, const uint32_t *groups,
@@ -318,10 +387,29 @@ enable_lanes(VkDevice device, uint32_t mode, uint32_t count, const uint32_t *gro
    status = {1, status.requests + 1, TU_PIL_LANES_ACCEPTED, mode, count};
    status.flags = TU_PIL_LANE_STATUS_DISPATCH_ROWS | TU_PIL_LANE_STATUS_TRANSFER_STAGES;
    const uint32_t rc = enable_lanes_locked(dev, mode, count, groups, ids, sdk);
+   if (rc == success && status.reason == TU_PIL_LANES_ACCEPTED && sdk && mode == 5 &&
+       state->dispatch_client && serial_pil_counters(dev))
+      status.flags |= TU_PIL_LANE_STATUS_ISOLATED_DISPATCH;
    status.counters = state->counter_count;
    if (rc != success && status.reason == TU_PIL_LANES_ACCEPTED)
       status.reason = TU_PIL_LANES_UNSUPPORTED_MODE;
    return rc;
+}
+
+VkResult VKAPI_CALL
+tu_pil_enable_dispatch_counters(VkDevice device)
+{
+   VK_FROM_HANDLE(tu_device, dev, device);
+   if (!dev || !dev->pil_scope || !has_pil_scope_layout(dev))
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+   auto *state = dev->pil_scope;
+   std::lock_guard<std::mutex> guard(state->lock);
+   // Older consumers reject labelled rows from compute-only command buffers.
+   // Keep their existing rows until a consumer opts in before a trace.
+   if (!state->dispatch_client && state->enabled)
+      return VK_NOT_READY;
+   state->dispatch_client = true;
+   return VK_SUCCESS;
 }
 
 VkResult VKAPI_CALL
@@ -343,8 +431,7 @@ enable_lanes_locked(tu_device *dev, uint32_t mode, uint32_t count, const uint32_
    auto &status = state->status;
    if (!groups || !ids || !count)
       return invalid;
-   if (sdk && (dev->physical_device->dev_id.chip_id != 0x44050000 ||
-               !dev->physical_device->has_preemption))
+   if (sdk && (!has_pil_scope_layout(dev) || !dev->physical_device->has_preemption))
       return unavailable;
    if (count > max_lanes) {
       status.reason = TU_PIL_LANES_TOO_MANY;
@@ -352,19 +439,24 @@ enable_lanes_locked(tu_device *dev, uint32_t mode, uint32_t count, const uint32_
    }
    if (mode != 5 && !(sdk && mode == 1))
       return unavailable;
-   /* The stage trace samples only the CP and always-on clocks. */
+   /* The SDK may repeat the stage trace's clock lanes after earlier traces.
+    * Keep all requested descriptors in order; duplicate lanes share a lease. */
    if (mode == 1) {
       bool cp = false, clock = false;
       for (uint32_t i = 0; i < count; i++) {
-         cp |= groups[i] == 0 && ids[i] == 1;
-         clock |= groups[i] == group_alwayson && ids[i] == 0;
+         if (groups[i] == 0 && ids[i] == 1)
+            cp = true;
+         else if (groups[i] == group_alwayson && ids[i] == 0)
+            clock = true;
+         else
+            return unavailable;
       }
-      if (count != 2 || !cp || !clock)
+      if (!cp || !clock)
          return unavailable;
    }
 
    if (state->enabled || state->recordings) {
-      if (same_request(state, sdk, count, groups, ids)) {
+      if (same_request(state, sdk, mode, count, groups, ids)) {
          state->enabled = true;
          status.reason = state->refusal;
          status.group = state->refused_group;
@@ -388,6 +480,9 @@ enable_lanes_locked(tu_device *dev, uint32_t mode, uint32_t count, const uint32_
    if (!release_leases(dev))
       return unavailable;
    unsigned unrouted = 0;
+   const bool serial_draws = sdk && mode == 5 && serial_pil_counters(dev);
+   state->serialize_draws = false;
+   state->raw = {};
    for (uint32_t i = 0; i < count; i++) {
       unsigned j = 0;
       while (j < state->counter_count &&
@@ -424,7 +519,27 @@ enable_lanes_locked(tu_device *dev, uint32_t mode, uint32_t count, const uint32_
          c.leased = true;
          state->counter_count++;
          const route_result route = route_counter(groups[i], ids[i], offset, &c);
-         if (route != route_ok && !unsampled_bv_counter(state, &c)) {
+         if (serial_draws && state->dispatch_client && route != route_none && c.pipe == pipe_br &&
+             c.trigger && !(c.group == 0 && c.selector == 1)) {
+            /* The BR graphics triggers latch asynchronously even after a compute
+             * WFI. Keep their normal graphics records; substitute the exact
+             * leased register values only on verified dispatch endpoints. */
+            auto &raw = state->raw;
+            assert(raw.dispatch_count < max_dispatch_lanes);
+            raw.dispatch_regs[raw.dispatch_count] = offset;
+            raw.dispatch_streams[raw.dispatch_count++] = c.stream;
+         }
+         const int stream = register_sample_stream(c.group, offset);
+         if (serial_draws && route == route_none && stream >= 0 &&
+             state->raw.count < max_raw_lanes) {
+            const unsigned raw = state->raw.count++;
+            c.stream = stream;
+            state->raw.regs[raw] = offset;
+            state->raw.streams[raw] = c.stream;
+            state->serialize_draws = true;
+         } else if (route == route_late && serial_draws) {
+            state->serialize_draws = true;
+         } else if (route != route_ok && !unsampled_bv_counter(state, &c)) {
             /* Refusing the request here leaves the profiling layer unable to
              * trace again after a few refusals. Accept it, sample nothing for
              * this counter, drop every execution, and name the first such
@@ -461,7 +576,19 @@ enable_lanes_locked(tu_device *dev, uint32_t mode, uint32_t count, const uint32_
          vs = &c;
       ps |= c.trigger == trigger_sp_ps;
    }
-   state->mixed_sample_points = vs && ps;
+   state->mixed_sample_points = vs && ps && !serial_draws;
+   if (vs && ps && serial_draws) {
+      /* Sample the complete BR SP lane set at fragment completion. WFI at
+       * each draw boundary keeps a later draw's vertex work out of the delta. */
+      for (unsigned i = 0; i < state->counter_count; i++) {
+         auto &c = state->counters[i];
+         if (c.group == group_sp && c.trigger == trigger_sp_vs) {
+            c.trigger = trigger_sp_ps;
+            c.select += 0x7ba - 0x7b1;
+         }
+      }
+      state->serialize_draws = true;
+   }
    if (state->mixed_sample_points) {
       if (!unrouted) {
          status.reason = TU_PIL_LANES_MIXED_SAMPLE_POINTS;
@@ -480,11 +607,16 @@ enable_lanes_locked(tu_device *dev, uint32_t mode, uint32_t count, const uint32_
    state->count = count;
    state->enabled = true;
    state->sdk = sdk;
+   state->mode = mode;
+   if (!unrouted && state->serialize_draws)
+      mesa_logi_once("PIL: isolating draws for additional A8XX counters "
+                     "(TU_DEBUG=pilnativecounters restores native routes only)");
    unsigned unsampled = 0;
    for (unsigned i = 0; i < state->counter_count; i++)
       unsampled += state->counters[i].unsampled;
    mesa_logi("Turnip PIL enabled mode %u with %u lanes on %u counters (%u BV counters unsampled, "
-             "%u without route)", mode, count, state->counter_count, unsampled, unrouted);
+             "%u without route, %u register snapshots)", mode, count, state->counter_count,
+             unsampled, unrouted, state->raw.count);
    return success;
 }
 
@@ -710,7 +842,9 @@ begin(tu_device *dev, scope_kind kind, const void *target, tu_scope_monitor *mon
           * when it was never submitted. */
          if (it->kind != scope_kind::command && !it->completion)
             return invalid;
-         if (it->preparing)
+         /* The recording still owns its marker and register-snapshot state
+          * until command_end (or cancellation), including before first submit. */
+         if (it->preparing || (it->kind == scope_kind::command && !it->recorded))
             return unavailable;
          if ((it->completion || it->last_queue) && completed(dev, it) != VK_SUCCESS)
             return unavailable;
@@ -758,7 +892,7 @@ command_begin(VkCommandBuffer command, tu_scope_monitor *monitor)
       return unavailable;
    }
    cmd->pil_sdk_draws = true;
-   cmd->pil_stages = cmd->device->pil_scope->count == 2;
+   cmd->pil_stages = cmd->device->pil_scope->mode == 1;
    return success;
 }
 
@@ -853,6 +987,44 @@ stage_surface_supported(const tu_cmd_buffer *cmd)
           !pass->has_fdm && pass->subpasses[0].samples <= 8;
 }
 
+/* Use fixed destinations in the recording's private BO. Each GMEM tile
+ * saves its range before draw_cs is called again. Every measurement carries
+ * its command-local marker, checked against the actual GPU trace on read. */
+static void
+snapshot_lanes(tu_cmd_buffer *cmd, tu_cs *cs, uint32_t tag)
+{
+   auto *raw = cmd->pil_raw;
+   if (!raw || raw->overflow)
+      return;
+   const unsigned id = tag & 0x3fffff;
+   if (id >= raw_ordinals) {
+      raw->overflow = true;
+      return;
+   }
+   const unsigned row = 2 * id + (((tag >> 22) & 31) != 3) +
+                        ((tag >> 27) == 1 ? raw_ordinals * 2 : 0);
+   uint64_t dst = cmd->pil_context_bo->iova + raw->offset + row * raw->stride();
+   tu_cs_emit_wfi(cs);
+   tu_cs_emit_pkt7(cs, CP_BARRIER, 1);
+   tu_cs_emit(cs, 1);
+   store_word(cs, dst, tag);
+   /* Record the BR switch-away generation beside each endpoint. KGSL leases
+    * count globally, so a delta spanning another context cannot be used. */
+   tu_cs_emit_pkt7(cs, CP_MEMCPY, 5);
+   tu_cs_emit(cs, 1);
+   tu_cs_emit_qw(cs, cmd->pil_context_bo->iova + raw->offset - 24);
+   tu_cs_emit_qw(cs, dst + 4);
+   for (unsigned i = 0; i < raw->count; ++i)
+      cs->reg_to_mem(dst + 8 * (1 + i), {.reg = raw->regs[i]}, {.cnt = 2, .is_64b = true});
+   if ((tag >> 27) == TU_PIL_STAGE_DISPATCH) {
+      for (unsigned i = 0; i < raw->dispatch_count; ++i)
+         cs->reg_to_mem(dst + 8 * (1 + raw->count + i), {.reg = raw->dispatch_regs[i]},
+                        {.cnt = 2, .is_64b = true});
+   }
+   tu_cs_emit_pkt7(cs, CP_WAIT_MEM_WRITES, 0);
+   tu_cs_emit_pkt7(cs, CP_WAIT_FOR_ME, 0);
+}
+
 /* The DBGC producer and its triggers are not part of the context that a
  * switch saves; only the scope state of each CP is saved and restored by the
  * firmware. The switch-away amble therefore stops the producer: left running,
@@ -908,20 +1080,32 @@ tu_pil_stage_boundary(tu_cmd_buffer *cmd, tu_cs *cs, unsigned stage, bool end)
          cmd->pil_ring_full = true;
          return;
       }
-      VkResult result = tu_cs_reserve_space(cs, 32);
+      VkResult result = tu_cs_reserve_space(cs, cmd->pil_raw ? 96 + 4 * cmd->pil_raw->dispatch_count : 32);
       if (result != VK_SUCCESS) {
          vk_command_buffer_set_error(&cmd->vk, result);
          return;
       }
-      // The end sample waits for the dispatch, and the CP can switch away
-      // there; the switch-away amble stops the producer and the sample is
-      // lost. Wait here instead, where a switch is followed by the restart.
-      if (end && cmd->pil_restart.size)
+      // Drain earlier graphics before the baseline and the dispatch before
+      // the endpoint. A switch at either wait must precede the scope restart.
+      const bool isolated = cmd->pil_isolated_dispatches;
+      if (isolated || (end && cmd->pil_restart.size))
          tu_cs_emit_wfi(cs);
-      // An end marker samples too: restart before it as well.
       restart_stopped_scope(cmd, cs);
-      const uint32_t id = (3u << 27) | cmd->pil_context_draw;
-      scope_marker(cs, id | ((end ? 1u : 3u) << 22), 2);
+      // v33 DrawtypeDispatch (5) lets PIL create a compute-only surface.
+      const unsigned op = end ? (isolated ? 5 : 1) : 3;
+      const unsigned sample_stage = isolated ? unsigned(TU_PIL_STAGE_DISPATCH) : 3u;
+      const uint32_t tag = (sample_stage << 27) | (op << 22) | cmd->pil_context_draw;
+      snapshot_lanes(cmd, cs, tag);
+      scope_marker(cs, tag, 2);
+      if (isolated) {
+         // SCOPE_CNTL requests a sample asynchronously in each cluster. Keep the next
+         // launch out of this sample, including a single wave which can finish before
+         // the SP has latched the baseline. Use the A8XX performance-query barrier.
+         tu_cs_emit_wfi(cs);
+         tu_cs_emit_pkt7(cs, CP_BARRIER, 1);
+         tu_cs_emit(cs, 1);
+         tu_cs_emit_pkt7(cs, CP_WAIT_FOR_ME, 0);
+      }
       return;
    }
    // Dispatch and standalone transfers run on the command stream outside a render pass.
@@ -1034,6 +1218,38 @@ scope_data_packet(tu_cs *cs, const uint32_t (&words)[N])
       tu_cs_emit(cs, words[i + 1]);
       tu_cs_emit(cs, words[i]);
    }
+}
+
+void
+tu_pil_raw_tile(tu_cmd_buffer *cmd, tu_cs *cs, bool end)
+{
+   if (!cmd->pil_context_active || !cmd->pil_raw || !cmd->state.rp.pil_first_raw_draw)
+      return;
+   auto *raw = cmd->pil_raw;
+   const unsigned first = cmd->state.rp.pil_first_raw_draw * 2;
+   const unsigned limit = (cmd->pil_context_draw + 1) * 2;
+   if (raw->overflow || first >= limit || limit > raw_ordinals * 2 ||
+       limit - first > raw_rows - raw->next_tile_row) {
+      raw->overflow = true;
+      return;
+   }
+   if (tu_cs_reserve_space(cs, 20) != VK_SUCCESS) {
+      raw->overflow = true;
+      return;
+   }
+   if (end) {
+      const uint64_t base = cmd->pil_context_bo->iova + raw->offset;
+      tu_cs_emit_pkt7(cs, CP_WAIT_MEM_WRITES, 0);
+      tu_cs_emit_pkt7(cs, CP_MEMCPY, 5);
+      tu_cs_emit(cs, (limit - first) * raw->stride() / 4);
+      tu_cs_emit_qw(cs, base + first * raw->stride());
+      tu_cs_emit_qw(cs, base + raw->next_tile_row * raw->stride());
+      tu_cs_emit_pkt7(cs, CP_WAIT_MEM_WRITES, 0);
+   }
+   const uint32_t token[] = {raw_tile_token, end ? 0 : raw->next_tile_row - first};
+   scope_data_packet(cs, token);
+   if (end)
+      raw->next_tile_row += limit - first;
 }
 
 // The SDK consumes NewBin (marker 2) before attaching subsequent stage indices.
@@ -1434,6 +1650,14 @@ make_scope_ambles(tu_cmd_buffer *cmd, scope_binding *item, tu_cs_entry (&entries
                              base.size / 4);
          if (away) {
             stop_vertex_scope(&sub, item->source_iova + item->saved + 4 * pipe, false);
+            if (item->raw.active() && pipe == pipe_br) {
+               const uint64_t epoch = item->source_iova + item->saved + 40;
+               tu_cs_emit_pkt7(&sub, CP_MEM_TO_MEM, 7);
+               tu_cs_emit(&sub, CP_MEM_TO_MEM_0_WAIT_FOR_MEM_WRITES);
+               tu_cs_emit_qw(&sub, epoch);
+               tu_cs_emit_qw(&sub, epoch);
+               tu_cs_emit_qw(&sub, epoch + 4);
+            }
          } else {
             // Restore the stream only. The command stream restarts the
             // producer before its next sample, see restart_stopped_scope.
@@ -1473,6 +1697,10 @@ scope_context_boundary(tu_cmd_buffer *cmd, scope_binding *item, bool end,
    if (rc != VK_SUCCESS)
       return rc;
    if (!end && !resume_queue) {
+      if (item->raw.active()) {
+         store_word(cs, item->source_iova + item->saved + 40, 0);
+         store_word(cs, item->source_iova + item->saved + 44, 1);
+      }
       for (unsigned i = 0; i < 4; i++)
          store_word(cs, item->source_iova + 192 + 16 * i + 8, 0);
       // A serial primary may run only BR. Initialise skipped-pipe status here
@@ -1603,7 +1831,7 @@ records_per_sample(const scope_binding *item, unsigned pipe)
    for (unsigned reg = 0; reg < config_regs; reg++)
       if (pil_select_pipe(0x700 + reg) == (int)pipe)
          selected += util_bitcount(item->config[reg] | sel_override_value(0x700 + reg));
-   return selected + 3;
+   return selected + 3 + (pipe == pipe_br ? item->raw.count : 0);
 }
 
 static VkResult
@@ -1620,6 +1848,7 @@ allocate_context(tu_device *dev, vk_object_base *parent, scope_binding *item)
       item->unrouted |= state->counters[i].unrouted;
    }
    item->generation = state->generation;
+   item->raw = item->kind == scope_kind::command && !item->unrouted ? state->raw : tu_pil_raw_capture{};
    uint32_t capacity[2];
    for (unsigned pipe = 0; pipe < 2; pipe++)
       /* A power of two, in case the DBGC wraps its write pointer with the
@@ -1628,7 +1857,10 @@ allocate_context(tu_device *dev, vk_object_base *parent, scope_binding *item)
                              min_ring_records, max_ring_records);
    const size_t bv_payload = context_header + size_t(capacity[0]) * 16;
    item->saved = bv_payload + size_t(capacity[1]) * 16;
-   const size_t size = item->saved + 64;
+   item->raw.offset = item->saved + 64;
+   item->raw.next_tile_row = raw_ordinals * 4;
+   const unsigned rows = item->raw.count ? raw_rows : (item->raw.dispatch_count ? 2 * raw_ordinals : 0);
+   const size_t size = item->raw.offset + rows * item->raw.stride();
    tu_bo *bo = nullptr;
    VkResult rc = tu_bo_init_new(dev, parent, &bo, size, TU_BO_ALLOC_INTERNAL_RESOURCE,
                                 "PIL scope context");
@@ -1661,8 +1893,7 @@ arm_context(VkCommandBuffer handle, tu_scope_monitor *monitor)
       return VK_ERROR_INITIALIZATION_FAILED;
    if (cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
        (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) ||
-       (!cmd->device->physical_device->has_preemption ||
-        cmd->device->physical_device->dev_id.chip_id != 0x44050000))
+       !cmd->device->physical_device->has_preemption || !has_pil_scope_layout(cmd->device))
       return VK_ERROR_FEATURE_NOT_PRESENT;
    auto *state = cmd->device->pil_scope;
    std::lock_guard<std::mutex> guard(state->lock);
@@ -1698,6 +1929,9 @@ arm_context(VkCommandBuffer handle, tu_scope_monitor *monitor)
    cmd->pil_context_draw = 0;
    cmd->pil_sdk_draws = false;
    cmd->pil_stages = false;
+   cmd->pil_serialize_draws = state->serialize_draws;
+   cmd->pil_isolated_dispatches = state->dispatch_client && serial_pil_counters(cmd->device);
+   cmd->pil_raw = item->raw.active() ? &item->raw : nullptr;
    cmd->pil_frame_delimiter = false;
    /* On failure command_begin cancels the recording. Nothing was emitted to
     * the command stream, so the application's commands are unaffected. */
@@ -1711,6 +1945,7 @@ stop_context(tu_cmd_buffer *cmd, scope_binding *item)
 {
    VkResult rc = scope_context_boundary(cmd, item, true);
    cmd->pil_context_active = false;
+   cmd->pil_raw = nullptr;
    if (rc != VK_SUCCESS) {
       vk_command_buffer_set_error(&cmd->vk, rc);
       return false;
@@ -2162,7 +2397,7 @@ arm_cursors(VkCommandBuffer handle, tu_scope_monitor *monitor, VkBuffer buffer, 
        (dst->vk.create_flags & (VK_BUFFER_CREATE_SPARSE_BINDING_BIT | VK_BUFFER_CREATE_PROTECTED_BIT)) ||
        !dst->bo || (offset & 3) || offset > dst->vk.size)
       return VK_ERROR_INITIALIZATION_FAILED;
-   if (cmd->device->physical_device->dev_id.chip_id != 0x44050000 ||
+   if (!has_pil_scope_layout(cmd->device) ||
        cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
        (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT))
       return VK_ERROR_FEATURE_NOT_PRESENT;
@@ -2224,11 +2459,13 @@ tu_pil_draw_boundary(tu_cmd_buffer *cmd, bool end)
       if (full && !cmd->pil_ring_full)
          stop_scope_triggers(cmd, &cmd->draw_cs);
       cmd->pil_ring_full |= full;
-      VkResult rc = full ? VK_SUCCESS : tu_cs_reserve_space(&cmd->draw_cs, 256);
+      VkResult rc = full ? VK_SUCCESS : tu_cs_reserve_space(&cmd->draw_cs, cmd->pil_raw ? 384 : 256);
       if (rc != VK_SUCCESS) {
          vk_command_buffer_set_error(&cmd->vk, rc);
          return;
       }
+      if (!full && cmd->pil_serialize_draws)
+         tu_cs_emit_wfi(&cmd->draw_cs);
       if (!full && !end)
          restart_stopped_scope(cmd, &cmd->draw_cs);
       const uint32_t modes[] = {CP_COND_REG_EXEC_0_GMEM | CP_COND_REG_EXEC_0_SYSMEM,
@@ -2253,6 +2490,13 @@ tu_pil_draw_boundary(tu_cmd_buffer *cmd, bool end)
             // draw operation[26:22] and command-local draw ordinal[21:0].
             // Its metrics builder pairs Begin (3) with Draw (1).
             const uint32_t stage = phase ? 1 : 3;
+            if (cmd->pil_raw && cmd->pil_raw->count) {
+               if (!cmd->state.rp.pil_first_raw_draw)
+                  cmd->state.rp.pil_first_raw_draw = cmd->pil_context_draw + 1;
+               const uint32_t tag = (stage << 27) | ((end ? 1u : 3u) << 22) |
+                                    (cmd->pil_context_draw + 1);
+               snapshot_lanes(cmd, &cmd->draw_cs, tag);
+            }
             if (!end) {
                // The profiling layer increments its recorded draw ID before
                // associating a post-draw label. Zero precedes the first draw.
@@ -2534,7 +2778,7 @@ arm_writer(VkCommandBuffer handle, tu_scope_monitor *monitor)
    VK_FROM_HANDLE(tu_cmd_buffer, cmd, handle);
    if (!recording(cmd) || !cmd->device->pil_scope)
       return VK_ERROR_INITIALIZATION_FAILED;
-   if (cmd->device->physical_device->dev_id.chip_id != 0x44050000)
+   if (!has_pil_scope_layout(cmd->device))
       return VK_ERROR_FEATURE_NOT_PRESENT;
    auto *state = cmd->device->pil_scope;
    std::lock_guard<std::mutex> guard(state->lock);
@@ -2551,6 +2795,8 @@ arm_writer(VkCommandBuffer handle, tu_scope_monitor *monitor)
 }
 
 struct tu_pil_execution {
+   tu_pil_raw_capture raw;
+   bool raw_packed;
    tu_queue *queue;
    /* Only valid until tu_pil_finish_executions(): a reused monitor or a
     * reset command buffer may erase the binding before the profiling layer
@@ -2573,6 +2819,133 @@ struct tu_pil_execution {
    size_t observation_offset;
    bool scoped;
 };
+
+struct pil_record {
+   uint32_t lo, hi, info, time;
+};
+
+/* The SDK needs the original cluster record for each native stream. Only
+ * replace its counter payload. The sequence is eight bits and cluster records
+ * can arrive on either side of the mailbox. Search less than half a wrap in
+ * either direction, and require exactly one record for every leased stream. */
+static bool
+pack_dispatch_lanes(tu_pil_execution *exec)
+{
+   const auto &raw = exec->raw;
+   const auto &stream = exec->layout.streams[pipe_br];
+   auto *base = static_cast<uint8_t *>(exec->bo->map);
+   auto *records = reinterpret_cast<pil_record *>(base + stream.payload_offset);
+   const unsigned count = *reinterpret_cast<uint32_t *>(base + stream.status_offset + 8);
+   if (raw.overflow || count > stream.capacity_records)
+      return false;
+   uint8_t index[256] = {};
+   for (unsigned j = 0; j < raw.dispatch_count; ++j)
+      index[raw.dispatch_streams[j]] = j + 1;
+   for (unsigned i = 0; i < count; ++i) {
+      const auto &r = records[i];
+      if ((r.time >> 28) != 2 || (r.info & 255) != 9 || r.hi != 2 ||
+          (r.lo >> 27) != TU_PIL_STAGE_DISPATCH)
+         continue;
+      const unsigned op = (r.lo >> 22) & 31, ordinal = r.lo & 0x3fffff;
+      if ((op != 3 && op != 5) || ordinal >= raw_ordinals)
+         return false;
+      const auto *start = reinterpret_cast<const uint32_t *>(base + raw.offset + 2 * ordinal * raw.stride());
+      const auto *sample = op == 3 ? start : start + raw.stride() / 4;
+      const uint32_t begin = (TU_PIL_STAGE_DISPATCH << 27) | (3u << 22) | ordinal;
+      if (sample[0] != r.lo || start[0] != begin || start[1] != sample[1])
+         return false;
+      uint64_t seen = 0;
+      constexpr unsigned radius = 120;
+      for (unsigned k = i > radius ? i - radius : 0; k < count && k <= i + radius; ++k) {
+         auto &v = records[k];
+         if ((v.time >> 28) != 1 || (v.info >> 24) != (r.info >> 24))
+            continue;
+         const unsigned lane = index[(v.info >> 8) & 255];
+         if (!lane)
+            continue;
+         const uint64_t bit = uint64_t(1) << (lane - 1);
+         if (seen & bit)
+            return false;
+         seen |= bit;
+         v.lo = sample[2 * (raw.count + lane)];
+         v.hi = sample[2 * (raw.count + lane) + 1];
+      }
+      if (seen != (uint64_t(1) << raw.dispatch_count) - 1)
+         return false;
+   }
+   return true;
+}
+
+/* The BR draw mailbox carries the hardware sequence and timestamp. Attach
+ * the leased 64-bit values there: on A830 the CP clock record can arrive on
+ * either side of the mailbox, or be absent on a culled bin. A tile marker picks
+ * the retained tile's endpoint rows. Private markers never reach PIL. */
+static bool
+pack_raw_lanes(tu_pil_execution *exec)
+{
+   const auto &raw = exec->raw;
+   const auto &stream = exec->layout.streams[pipe_br];
+   auto *base = static_cast<uint8_t *>(exec->bo->map);
+   auto *records = reinterpret_cast<pil_record *>(base + stream.payload_offset);
+   auto &count = *reinterpret_cast<uint32_t *>(base + stream.status_offset + 8);
+   if (raw.overflow || count > stream.capacity_records)
+      return false;
+   if (!count)
+      return true;
+   const unsigned capacity = MIN2(uint64_t(count) * (raw.count + 1), stream.capacity_records);
+   auto *out = new (std::nothrow) pil_record[capacity];
+   if (!out)
+      return false;
+   uint32_t bias = 0, written = 0;
+   bool valid = true;
+   for (unsigned i = 0; valid && i < count; ++i) {
+      const auto &r = records[i];
+      const uint32_t type = r.time >> 28;
+      if (type == 2 && (r.info & 0xff) == 0 && r.hi == raw_tile_token) {
+         valid = r.lo < raw_rows && bool(r.lo) != bool(bias);
+         bias = r.lo;
+         continue;
+      }
+      if (written == capacity) {
+         valid = false;
+         break;
+      }
+      out[written++] = r;
+      if (type != 2 || (r.info & 0xff) != 9 || r.hi != 2)
+         continue;
+      const unsigned stage = r.lo >> 27, op = (r.lo >> 22) & 31;
+      const unsigned end_op = stage == TU_PIL_STAGE_DISPATCH ? 5 : 1;
+      if ((stage != 1 && stage != 3 && stage != TU_PIL_STAGE_DISPATCH) ||
+          (op != end_op && op != 3))
+         continue;
+      const unsigned ordinal = r.lo & 0x3fffff;
+      const uint32_t pair = 2 * ordinal + (stage == 1 ? 2 * raw_ordinals : bias);
+      if (ordinal >= raw_ordinals || pair + 1 >= raw_rows || raw.count > capacity - written) {
+         valid = false;
+         break;
+      }
+      const auto *start = reinterpret_cast<const uint32_t *>(base + raw.offset + pair * raw.stride());
+      const auto *end = start + raw.stride() / 4;
+      const auto *sample = op == 3 ? start : end;
+      const uint32_t begin_tag = (stage << 27) | (3u << 22) | ordinal;
+      if (sample[0] != r.lo || (op == end_op && (start[0] != begin_tag || start[1] != end[1]))) {
+         mesa_logw_once("PIL: incomplete or preempted register sample for tag %#x (row %u)", r.lo, pair);
+         valid = false;
+         break;
+      }
+      for (unsigned j = 0; j < raw.count; ++j)
+         out[written++] = {sample[2 + 2 * j], sample[3 + 2 * j],
+                           (r.info & 0xffff0000u) | (uint32_t(raw.streams[j]) << 8) | 8,
+                           (r.time & 0x0fffffffu) | (1u << 28)};
+   }
+   valid &= !bias;
+   if (valid) {
+      memcpy(records, out, written * sizeof(*out));
+      count = written;
+   }
+   delete[] out;
+   return valid;
+}
 
 static VkResult
 execution_complete(void *object, VkBool32 wait)
@@ -2604,7 +2977,7 @@ execution_prefix(void *object)
    /* The BR cursor counts the records the scope wrote. Compare it with the
     * estimate the ring was sized from, and drop a result whose records do not
     * fit: the earliest ones were overwritten or written past the ring. */
-   if (execution->scoped && !drop && execution->rows) {
+   if (execution->scoped && !drop && execution->rows && !execution->raw_packed) {
       const auto &stream = execution->layout.streams[pipe_br];
       const uint32_t cursor = words[(stream.status_offset + 8) / 4];
       const uint32_t samples = 2 * execution->rows;
@@ -2624,6 +2997,13 @@ execution_prefix(void *object)
                    execution->submit_id, cursor, stream.capacity_records);
          drop = true;
       }
+   }
+   if (!drop && execution->raw.active() && !execution->raw_packed) {
+      drop = (execution->raw.dispatch_count && !pack_dispatch_lanes(execution)) ||
+             (execution->raw.count && !pack_raw_lanes(execution));
+      if (drop)
+         mesa_logw("PIL: dropping submission %u with unmatched register samples", execution->submit_id);
+      execution->raw_packed = !drop;
    }
    if (drop) {
       for (unsigned pipe = 0; pipe < 2; pipe++)
@@ -2714,6 +3094,7 @@ tu_pil_prepare_execution(tu_queue *queue, tu_cmd_buffer *cmd,
    execution->queue = queue;
    execution->recording = item;
    execution->saved = item->saved;
+   execution->raw = item->raw;
    execution->layout = item->layout;
    execution->layout.lanes = nullptr; /* the binding's; the slot keeps its own copy */
    execution->unrouted = item->unrouted;

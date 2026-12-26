@@ -28,6 +28,7 @@ void tu_pil_bin(tu_cmd_buffer *cmd, tu_cs *cs, uint32_t x, uint32_t y, VkExtent2
 void tu_pil_surface(tu_cmd_buffer *cmd, tu_cs *cs, bool gmem, bool hw_binning,
                     uint32_t tiles, VkExtent2D tile_size);
 void tu_pil_draw_boundary(tu_cmd_buffer *cmd, bool end);
+void tu_pil_raw_tile(tu_cmd_buffer *cmd, tu_cs *cs, bool end);
 void tu_pil_cancel_command(tu_cmd_buffer *cmd);
 void tu_pil_abandon_command(tu_cmd_buffer *cmd);
 PFN_vkVoidFunction tu_pil_scope_function(uint32_t id, bool diagnostic);
@@ -123,6 +124,9 @@ enum tu_pil_lane_reason {
  * and Clear{Color,DepthStencil}Image report a Blit stage, like CopyBuffer,
  * CopyImage and FillBuffer. Drivers without this flag emit no stage for them. */
 #define TU_PIL_LANE_STATUS_TRANSFER_STAGES 0x2u
+/* Mode 5 emits typed dispatch endpoints around isolated compute work,
+ * including command buffers with no graphics draws. */
+#define TU_PIL_LANE_STATUS_ISOLATED_DISPATCH 0x4u
 struct tu_pil_lane_status {
    uint32_t version; /* 1 */
    uint32_t requests;
@@ -134,4 +138,5 @@ struct tu_pil_lane_status {
 typedef VkResult (VKAPI_PTR *tu_get_pil_lane_status)(VkDevice, struct tu_pil_lane_status *);
 #ifdef __cplusplus
 VkResult VKAPI_CALL tu_pil_get_lane_status(VkDevice device, tu_pil_lane_status *status);
+VkResult VKAPI_CALL tu_pil_enable_dispatch_counters(VkDevice device);
 #endif

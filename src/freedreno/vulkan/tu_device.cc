@@ -3772,6 +3772,8 @@ tu_GetDeviceProcAddr(VkDevice handle, const char *pName)
          return (PFN_vkVoidFunction)tu_pil_get_diagnostic;
       if (dev->pil_scope && !strcmp(pName, "vkGetPilLaneStatusMESA"))
          return (PFN_vkVoidFunction)tu_pil_get_lane_status;
+      if (dev->pil_scope && !strcmp(pName, "vkEnablePilDispatchCountersMESA"))
+         return (PFN_vkVoidFunction)tu_pil_enable_dispatch_counters;
       if (tu_pil_resolver_name(pName))
          return (PFN_vkVoidFunction)tu_pil_resolve_scope;
       if (!strcmp(pName, "vkGetPilScopeReadbackMESA")) {
