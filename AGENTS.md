@@ -1,7 +1,36 @@
 # AGENTS.md
 
-This is tencentmalos/mesa-mirror, a private Turnip fork used by shadPS4 and
-Azahar. Nothing here is submitted to Mesa directly.
+This is tencentmalos/mesa-mirror, the Turnip driver shared by shadPS4, shadPS5,
+SteamPSP and Azahar. Nothing here is submitted to Mesa directly. The repository
+is public: keep device serials, internal hosts and internal Git addresses out of
+code, comments and commit messages.
+
+## Shared line
+
+- `malos/main` is the one line consumers pin, like Foundation's `main`. It only
+  moves forward by fast-forward. `main` tracks upstream Mesa.
+- Start topic branches from `malos/main` and merge them back once every build
+  below passes. Do not leave a consumer on its own long-lived branch.
+- Consumers pin an exact commit as a submodule and carry no Mesa patches. A
+  change one consumer needs belongs here, off by default when it alters
+  behaviour for the others (an environment variable, `TU_DEBUG` or driconf).
+- A consumer moves its pin after its own device check. Say in the commit what
+  was built and what was not run on hardware.
+- Experiments stay on their branch until they are usable:
+  `codex/turnip-mesh-prototype` (compute and native AQE mesh shaders) is not
+  part of the shared line.
+
+| Consumer | Build | What it relies on |
+|---|---|---|
+| shadPS4 | Android, NDK r29, API 33, static hidden C++ runtime | A8XX compute and LRZ fixes, command-stream diagnostics, PIL profiling |
+| SteamPSP games and XR process | Android with X11, NDK r27d, API 33; Android only for the app | Wine ICD, `XRGAME_X11_AHB`, `TU_MAX_SAMPLES`, `TU_DEBUG=fdmviz`, bin foveation reset |
+| SteamPSP Steam client | aarch64 glibc, X11, Zink | `XRGAME_X11_HOST_DISPLAY`, kopper pixmap readback |
+| Azahar, Swan XR | Android, NDK r29 | Fragment density map 2, encoder layouts, foveated rendering |
+
+`tu_debug_flags` has 64 bits. Bit 61 is reserved for PIL work, 62 is `fdmviz`,
+63 is free. Retire finished diagnostics before adding more.
+
+## Rules for changes
 
 - Do not open merge requests, comment or otherwise take part on Mesa's GitLab.
   Anything sent upstream is reworded and submitted by the user.
