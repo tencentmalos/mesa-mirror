@@ -61,6 +61,7 @@ static const struct debug_control tu_debug_options[] = {
    { "kgsl_preempt_rb", TU_DEBUG_KGSL_PREEMPT_RB },
    { "kgsl_preempt_fg", TU_DEBUG_KGSL_PREEMPT_FG },
    { "cmd_no_preempt", TU_DEBUG_CMD_NO_PREEMPT },
+   { "fdmviz", TU_DEBUG_FDM_VISUALIZE },
    { "lrznoselinit", TU_DEBUG_LRZ_NO_SEL_INIT },
    { "nocsreemit", TU_DEBUG_NO_CS_REEMIT },
    { "cs_recycle", TU_DEBUG_CS_RECYCLE },
@@ -79,7 +80,6 @@ static const struct debug_control tu_debug_options[] = {
    { "piltslastbin", TU_DEBUG_PIL_TS_LAST_BIN },
    { "pilnobvsurfaces", TU_DEBUG_PIL_NO_BV_SURFACES },
    { "pilcb", TU_DEBUG_PIL_CONCURRENT_BINNING },
-   { "fdmviz", TU_DEBUG_FDM_VISUALIZE },
    { NULL, 0 }
 };
 
